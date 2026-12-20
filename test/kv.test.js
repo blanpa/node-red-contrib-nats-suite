@@ -921,3 +921,217 @@ test('kv watch with include "history" delivers prior revisions, not just the lat
     await destroyBucket(bucket);
   }
 });
+
+test('kv get History Limit keeps the most recent revisions', async t => {
+  const skipReason = await ensureStackUp();
+  if (skipReason) {
+    t.skip(skipReason);
+    return;
+  }
+
+  const bucket = `test_kv_hist_limit_${Date.now().toString(36)}`;
+  const key = 'limited';
+
+  const seedNc = await connectDirectNats();
+  const seedKv = await new Kvm(seedNc).create(bucket, {
+    storage: 'memory',
+    history: 10,
+  });
+  for (const value of ['v1', 'v2', 'v3', 'v4']) await seedKv.put(key, value);
+  await ignoreFailure(seedNc.close());
+
+  const nodes = [
+    serverNode('kvhl-srv'),
+    {
+      id: 'kvhl-get',
+      type: 'nats-suite-kv-get',
+      z: 'FLOW',
+      server: 'kvhl-srv',
+      bucket,
+      history: 10,
+      maxAge: 0,
+      maxBytes: 0,
+      maxValueSize: 0,
+      compression: false,
+      replicas: 1,
+      storage: 'memory',
+      mode: 'get',
+      keyFrom: 'config',
+      key,
+      includeHistory: true,
+      historyLimit: 2,
+      ignoreDeletes: true,
+      parseJSON: false,
+      debug: false,
+      wires: [['kvhl-debug']],
+    },
+    {
+      id: 'kvhl-debug',
+      type: 'debug',
+      z: 'FLOW',
+      active: true,
+      tosidebar: true,
+      console: false,
+      complete: 'true',
+      wires: [],
+    },
+    {
+      id: 'kvhl-inject',
+      type: 'inject',
+      z: 'FLOW',
+      props: [{ p: 'payload' }],
+      repeat: '',
+      once: false,
+      payload: '',
+      payloadType: 'str',
+      wires: [['kvhl-get']],
+    },
+  ];
+
+  const comms = connectComms();
+  let flowId;
+  try {
+    await comms.ready;
+    const srvConnected = comms.waitForStatus(
+      'kvhl-srv',
+      d => d.fill === 'green',
+      20000
+    );
+    flowId = await deployFlow(nodes);
+    await srvConnected;
+
+    const got = comms.waitForDebug('kvhl-debug', 10000);
+    await triggerInject('kvhl-inject');
+    const msg = await got;
+
+    assert.equal(msg.payload, 'v4');
+    assert.deepEqual(
+      msg._history.map(h => h.value),
+      ['v3', 'v4'],
+      'a limit of 2 returns the two newest revisions, oldest first'
+    );
+  } finally {
+    if (flowId) await ignoreFailure(deleteFlow(flowId));
+    comms.close();
+    await destroyBucket(bucket);
+  }
+});
+
+test('kv put: a burst of messages before the bucket is open opens it once', async t => {
+  const skipReason = await ensureStackUp();
+  if (skipReason) {
+    t.skip(skipReason);
+    return;
+  }
+
+  const bucket = `test_kv_burst_${Date.now().toString(36)}`;
+  const burst = 20;
+
+  const nodes = [
+    serverNode('kvb-srv'),
+    {
+      // One synchronous loop: every message reaches kv-put before its first
+      // bucket open has returned.
+      id: 'kvb-fn',
+      type: 'function',
+      z: 'FLOW',
+      name: '',
+      func: `for (let i = 0; i < ${burst}; i++) node.send({ key: 'k' + i, payload: 'v' + i });\nreturn null;`,
+      outputs: 1,
+      noerr: 0,
+      initialize: '',
+      finalize: '',
+      libs: [],
+      wires: [['kvb-put']],
+    },
+    {
+      id: 'kvb-put',
+      type: 'nats-suite-kv-put',
+      z: 'FLOW',
+      server: 'kvb-srv',
+      bucket,
+      history: 1,
+      maxAge: 0,
+      maxBytes: 0,
+      maxValueSize: 0,
+      compression: false,
+      replicas: 1,
+      storage: 'memory',
+      operation: 'put',
+      keyFrom: 'msg',
+      valueFrom: 'payload',
+      stringifyJSON: false,
+      debug: false,
+      wires: [['kvb-debug']],
+    },
+    {
+      id: 'kvb-debug',
+      type: 'debug',
+      z: 'FLOW',
+      active: true,
+      tosidebar: true,
+      console: false,
+      complete: 'true',
+      wires: [],
+    },
+    {
+      id: 'kvb-inject',
+      type: 'inject',
+      z: 'FLOW',
+      props: [{ p: 'payload' }],
+      repeat: '',
+      once: false,
+      payload: '',
+      payloadType: 'str',
+      wires: [['kvb-fn']],
+    },
+  ];
+
+  const spyNc = await connectDirectNats();
+  // Every stream create the node sends for this bucket crosses the wire as a
+  // JetStream API request on this subject.
+  const creates = spyNc.subscribe(`$JS.API.STREAM.CREATE.KV_${bucket}`);
+  let createCount = 0;
+  const counting = (async () => {
+    for await (const m of creates) {
+      void m;
+      createCount++;
+    }
+  })();
+  await spyNc.flush();
+
+  const comms = connectComms();
+  let flowId;
+  try {
+    await comms.ready;
+    const srvConnected = comms.waitForStatus(
+      'kvb-srv',
+      d => d.fill === 'green',
+      20000
+    );
+    const puts = collectDebugMessages('kvb-debug', burst, 20000);
+    flowId = await deployFlow(nodes);
+    await srvConnected;
+
+    await triggerInject('kvb-inject');
+    await puts;
+    await spyNc.flush();
+
+    assert.equal(createCount, 1, 'the bucket is created once for the burst');
+
+    const checkNc = await connectDirectNats();
+    try {
+      const kv = await new Kvm(checkNc).open(bucket);
+      assert.equal((await kv.status()).values, burst, 'every put landed');
+    } finally {
+      await ignoreFailure(checkNc.close());
+    }
+  } finally {
+    if (flowId) await ignoreFailure(deleteFlow(flowId));
+    comms.close();
+    creates.unsubscribe();
+    await counting;
+    await ignoreFailure(spyNc.close());
+    await destroyBucket(bucket);
+  }
+});

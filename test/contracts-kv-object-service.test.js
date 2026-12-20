@@ -523,3 +523,61 @@ test('kv-get: watch-mode close is awaited with no leaked watcher on immediate re
     }
   }
 });
+
+test('server: a TLS file that cannot be read stops the connection and reaches Catch with the reason', async t => {
+  if (!(await checkStack(t))) return;
+
+  const id = uid('tls-');
+  const srv = `${id}srv`;
+  const put = `${id}put`;
+  const inj = `${id}inj`;
+  const cat = `${id}cat`;
+  const dbg = `${id}dbg`;
+  const missing = `/nonexistent/${id}/ca.pem`;
+
+  const nodes = [
+    serverNode(srv, { enableTLS: true, tlsCaFile: missing }),
+    {
+      id: put,
+      type: 'nats-suite-kv-put',
+      z: 'FLOW',
+      server: srv,
+      bucket: uid('contracts_tls'),
+      storage: 'memory',
+      replicas: 1,
+      operation: 'put',
+      keyFrom: 'config',
+      key: 'k',
+      valueFrom: 'config',
+      value: 'v',
+      debug: false,
+      wires: [[]],
+    },
+    injectNode(inj, put, [{ p: 'payload', v: 'probe', vt: 'str' }]),
+    catchNode(cat, [put], dbg),
+    debugNode(dbg),
+  ];
+
+  const comms = connectComms();
+  let flowId;
+  try {
+    await comms.ready;
+    const disconnected = comms.waitForStatus(srv, d => d.fill === 'red', 15000);
+    flowId = await deployFlow(nodes);
+    await disconnected;
+
+    const caught = comms.waitForDebug(dbg, 8000);
+    await triggerInject(inj);
+    const caughtMsg = await caught;
+
+    assert.match(caughtMsg.error.message, /Cannot read TLS CA certificate/);
+    assert.match(caughtMsg.error.message, /ENOENT/);
+    assert.ok(
+      caughtMsg.error.message.includes(missing),
+      'the message names the file'
+    );
+  } finally {
+    if (flowId) await ignoreFailure(deleteFlow(flowId));
+    comms.close();
+  }
+});

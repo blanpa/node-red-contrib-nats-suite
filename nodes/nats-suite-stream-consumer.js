@@ -8,6 +8,7 @@ const {
 } = require('@nats-io/jetstream');
 const { resolveServer } = require('../lib/connect');
 const { attachStatus } = require('../lib/status');
+const { fromNats } = require('../lib/headers');
 const { fromMsg } = require('../lib/payload');
 const { parseDuration } = require('../lib/duration');
 
@@ -256,13 +257,7 @@ module.exports = function (RED) {
         };
 
         // Add headers if present
-        if (jetMsg.headers) {
-          const headers = {};
-          for (const [key, values] of jetMsg.headers) {
-            headers[key] = values.length === 1 ? values[0] : values;
-          }
-          outMsg.headers = headers;
-        }
+        if (jetMsg.headers) outMsg.headers = fromNats(jetMsg.headers);
 
         // Add acknowledgment functions based on policy
         if (config.ackPolicy === 'explicit') {
@@ -581,13 +576,7 @@ module.exports = function (RED) {
             msg.subject = storedMsg.subject;
             msg.sequence = toNumber(storedMsg.seq);
             msg.timestamp = storedMsg.timestamp;
-            if (storedMsg.header) {
-              const headers = {};
-              for (const [key, values] of storedMsg.header) {
-                headers[key] = values.length === 1 ? values[0] : values;
-              }
-              msg.headers = headers;
-            }
+            if (storedMsg.header) msg.headers = fromNats(storedMsg.header);
             setGreenStatus(streamName);
             break;
           }

@@ -3,6 +3,7 @@
 const { Kvm } = require('@nats-io/kv');
 const { resolveServer } = require('../lib/connect');
 const { attachStatus } = require('../lib/status');
+const { once } = require('../lib/once');
 
 module.exports = function (RED) {
   function NatsKvGetNode(config) {
@@ -22,7 +23,6 @@ module.exports = function (RED) {
     this.replicas = parseInt(config.replicas) || 1;
     this.storage = config.storage || 'file';
 
-    let kvStore = null;
     let watcher = null;
     let watchTask = null;
     let watchSetupTask = null;
@@ -44,10 +44,9 @@ module.exports = function (RED) {
 
     // Helper: Get or create KV bucket. Kvm#create() is create-or-open (a
     // no-op if the bucket already exists), so it replaces the old
-    // try-bare-open-then-create-with-options fallback outright.
-    const getKVBucket = async () => {
-      if (kvStore) return kvStore;
-
+    // try-bare-open-then-create-with-options fallback outright. once() makes
+    // a burst of messages before the bucket is open share one open.
+    const getKVBucket = once(async () => {
       const nc = await node.serverConfig.getConnection();
       const createOptions = {
         history: node.history,
@@ -63,9 +62,8 @@ module.exports = function (RED) {
         if (createOptions[key] === undefined) delete createOptions[key];
       });
 
-      kvStore = await new Kvm(nc).create(node.bucket, createOptions);
-      return kvStore;
-    };
+      return new Kvm(nc).create(node.bucket, createOptions);
+    });
 
     // Helper: Parse value if JSON
     const parseValue = value => {
@@ -129,8 +127,9 @@ module.exports = function (RED) {
               created: h.created ? new Date(h.created).toISOString() : null,
               operation: h.operation,
             });
-            if (limit > 0 && historyArray.length >= limit) {
-              break;
+            // The history runs oldest to newest: keep the newest `limit`.
+            if (limit > 0 && historyArray.length > limit) {
+              historyArray.shift();
             }
           }
 
@@ -445,7 +444,7 @@ module.exports = function (RED) {
         closeError = err;
       } finally {
         this.serverConfig.unregisterConnectionUser(node.id);
-        kvStore = null;
+        getKVBucket.reset();
         node.status({});
         done(closeError);
       }

@@ -4,6 +4,7 @@ const { Kvm } = require('@nats-io/kv');
 const { JetStreamApiCodes, JetStreamApiError } = require('@nats-io/jetstream');
 const { resolveServer } = require('../lib/connect');
 const { attachStatus } = require('../lib/status');
+const { once } = require('../lib/once');
 
 module.exports = function (RED) {
   function NatsKvPutNode(config) {
@@ -26,16 +27,14 @@ module.exports = function (RED) {
     this.storage = config.storage || 'file';
     this.bucketMarkerTTL = parseInt(config.bucketMarkerTTL) || 0;
 
-    let kvStore = null;
     let statusTimer = null;
     const isDebug = config.debug || this.serverConfig.debug || false;
 
     // Helper: Get or create KV bucket. Kvm#create() is create-or-open (a
     // no-op if the bucket already exists), so it replaces the old
-    // try-bare-open-then-create-with-options fallback outright.
-    const getKVBucket = async () => {
-      if (kvStore) return kvStore;
-
+    // try-bare-open-then-create-with-options fallback outright. once() makes
+    // a burst of messages before the bucket is open share one open.
+    const getKVBucket = once(async () => {
       const nc = await node.serverConfig.getConnection();
       const createOptions = {
         history: node.history,
@@ -52,9 +51,8 @@ module.exports = function (RED) {
         if (createOptions[key] === undefined) delete createOptions[key];
       });
 
-      kvStore = await new Kvm(nc).create(node.bucket, createOptions);
-      return kvStore;
-    };
+      return new Kvm(nc).create(node.bucket, createOptions);
+    });
 
     // Helper: Stringify value if needed
     const prepareValue = value => {
@@ -485,7 +483,7 @@ module.exports = function (RED) {
       if (statusTimer) clearTimeout(statusTimer);
       detachStatus();
       this.serverConfig.unregisterConnectionUser(node.id);
-      kvStore = null;
+      getKVBucket.reset();
       node.status({});
       done();
     });

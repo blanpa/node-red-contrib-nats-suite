@@ -2048,3 +2048,43 @@ test('stream-publisher: "batch-publish" is genuinely atomic - a bad expect on th
     await ignoreFailure(directNc.close());
   }
 });
+
+test('stream-publisher: creating a missing stream uses the configured Discard policy', async t => {
+  if (!(await checkStack(t))) return;
+
+  const id = uid('discard-');
+  const streamName = `STREAM_${id}`;
+  const subject = `test.jetstream.discard.${id}`;
+  const srv = `${id}srv`;
+  const spub = `${id}spub`;
+  const dbg = `${id}dbg`;
+
+  const publisher = streamPublisherNode(spub, srv, streamName, subject, dbg);
+  publisher.discard = 'new';
+  publisher.maxBytes = 65536;
+
+  const nodes = [serverNode(srv), publisher, debugNode(dbg)];
+
+  const comms = connectComms();
+  const directNc = await connectDirectNats();
+  let flowId;
+  try {
+    await comms.ready;
+    const created = comms.waitForStatus(
+      spub,
+      d => d.text === `stream ${streamName} created`,
+      15000
+    );
+    flowId = await deployFlow(nodes);
+    await created;
+
+    const jsm = await jetstreamManager(directNc);
+    const info = await jsm.streams.info(streamName);
+    assert.equal(info.config.discard, 'new');
+  } finally {
+    if (flowId) await ignoreFailure(deleteFlow(flowId));
+    comms.close();
+    await deleteStream(directNc, streamName);
+    await ignoreFailure(directNc.close());
+  }
+});

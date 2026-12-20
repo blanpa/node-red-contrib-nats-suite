@@ -724,7 +724,9 @@ test('publish: enableHeaders sends configured + dynamic msg.headers as real NATS
       { p: 'payload', v: 'header-test-payload', vt: 'str' },
       {
         p: 'headers',
-        v: JSON.stringify({ 'X-Dynamic': 'msg-value' }),
+        // A JSON string, not JSON.stringify(): an object literal would turn
+        // "__proto__" into a prototype instead of a key.
+        v: '{"X-Dynamic":"msg-value","__proto__":"proto-value","X-Multi":["one","two"]}',
         vt: 'json',
       },
     ]),
@@ -747,6 +749,16 @@ test('publish: enableHeaders sends configured + dynamic msg.headers as real NATS
     assert.ok(msg.headers, 'message should carry real NATS headers');
     assert.equal(msg.headers.get('X-Static'), 'config-value');
     assert.equal(msg.headers.get('X-Dynamic'), 'msg-value');
+    assert.equal(
+      msg.headers.get('__proto__'),
+      'proto-value',
+      'a "__proto__" header name is sent like any other'
+    );
+    assert.deepEqual(
+      msg.headers.values('X-Multi'),
+      ['one', 'two'],
+      'an array value is sent as several values of one header'
+    );
     assert.equal(Buffer.from(msg.data).toString('utf8'), 'header-test-payload');
   } finally {
     if (flowId) await deleteFlow(flowId).catch(() => {});

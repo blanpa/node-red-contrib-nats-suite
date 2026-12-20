@@ -212,48 +212,46 @@ module.exports = function (RED) {
       if (isDebug) this.log(`[NATS] Auth error stack: ${authErr.stack}`);
     }
 
-    // TLS Configuration
+    // TLS Configuration. A configured file that cannot be read stops the
+    // connection (see connectNats): dialing without the CA, certificate or
+    // key the user set up would trust only the system CAs or skip mTLS.
+    let tlsFileError = null;
     if (this.enableTLS) {
       ConnectionOptions.tls = {
         rejectUnauthorized: this.tlsRejectUnauthorized,
       };
 
-      try {
-        // Load CA certificate if provided
-        if (this.tlsCaFile && fs.existsSync(this.tlsCaFile)) {
-          ConnectionOptions.tls.ca = fs.readFileSync(this.tlsCaFile);
-          if (isDebug)
-            this.log(`[NATS] Loaded CA certificate from: ${this.tlsCaFile}`);
+      const tlsFiles = [
+        ['ca', this.tlsCaFile, 'CA certificate'],
+        ['cert', this.tlsCertFile, 'client certificate'],
+        ['key', this.tlsKeyFile, 'client key'],
+      ];
+      for (const [option, file, label] of tlsFiles) {
+        if (!file) continue;
+        try {
+          ConnectionOptions.tls[option] = fs.readFileSync(file);
+          if (isDebug) this.log(`[NATS] Loaded TLS ${label} from: ${file}`);
+        } catch (err) {
+          tlsFileError = new Error(`Cannot read TLS ${label}: ${err.message}`, {
+            cause: err,
+          });
+          this.error(`[NATS] ${tlsFileError.message}`);
+          break;
         }
+      }
 
-        // Load client certificate if provided (for mTLS)
-        if (this.tlsCertFile && fs.existsSync(this.tlsCertFile)) {
-          ConnectionOptions.tls.cert = fs.readFileSync(this.tlsCertFile);
-          if (isDebug)
-            this.log(
-              `[NATS] Loaded client certificate from: ${this.tlsCertFile}`
-            );
-        }
-
-        // Load client key if provided (for mTLS)
-        if (this.tlsKeyFile && fs.existsSync(this.tlsKeyFile)) {
-          ConnectionOptions.tls.key = fs.readFileSync(this.tlsKeyFile);
-          if (isDebug)
-            this.log(`[NATS] Loaded client key from: ${this.tlsKeyFile}`);
-        }
-
-        if (isDebug) {
-          this.log(`[NATS] TLS enabled with:`);
-          this.log(`  - Reject Unauthorized: ${this.tlsRejectUnauthorized}`);
-          this.log(`  - CA Certificate: ${this.tlsCaFile ? 'loaded' : 'none'}`);
-          this.log(
-            `  - Client Certificate: ${this.tlsCertFile ? 'loaded' : 'none'}`
-          );
-          this.log(`  - Client Key: ${this.tlsKeyFile ? 'loaded' : 'none'}`);
-        }
-      } catch (tlsErr) {
-        this.error(`[NATS] TLS configuration error: ${tlsErr.message}`);
-        if (isDebug) this.log(`[NATS] TLS error stack: ${tlsErr.stack}`);
+      if (isDebug) {
+        this.log(`[NATS] TLS enabled with:`);
+        this.log(`  - Reject Unauthorized: ${this.tlsRejectUnauthorized}`);
+        this.log(
+          `  - CA Certificate: ${ConnectionOptions.tls.ca ? 'loaded' : 'none'}`
+        );
+        this.log(
+          `  - Client Certificate: ${ConnectionOptions.tls.cert ? 'loaded' : 'none'}`
+        );
+        this.log(
+          `  - Client Key: ${ConnectionOptions.tls.key ? 'loaded' : 'none'}`
+        );
       }
     } else {
       if (isDebug) this.log(`[NATS] TLS is disabled for this connection`);
@@ -364,6 +362,12 @@ module.exports = function (RED) {
     };
 
     const connectNats = async () => {
+      // A config error, not a network one: retrying cannot fix it.
+      if (tlsFileError) {
+        this.connectionStatus = 'disconnected';
+        this.emitStatusChange();
+        throw tlsFileError;
+      }
       while (!closing) {
         try {
           this.connectionStatus = 'connecting';

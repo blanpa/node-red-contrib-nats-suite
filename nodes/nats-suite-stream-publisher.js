@@ -10,6 +10,7 @@ const {
 const { resolveServer } = require('../lib/connect');
 const { attachStatus } = require('../lib/status');
 const { toPayload } = require('../lib/payload');
+const { toNats } = require('../lib/headers');
 const { parseDuration } = require('../lib/duration');
 
 module.exports = function (RED) {
@@ -79,19 +80,6 @@ module.exports = function (RED) {
       if (closing) throw new Error('Node is closing');
       jsClient = client;
       jsm = manager;
-    };
-
-    // Helper: Convert a plain {key: value} object into a real NATS MsgHdrs
-    // instance, or undefined if there's nothing to convert. Shared by the
-    // regular publish path and batch-publish so a future header-handling
-    // change (e.g. multi-value headers) only needs to land in one place.
-    const buildNatsHeaders = headersObj => {
-      if (!headersObj || typeof headersObj !== 'object') return undefined;
-      const h = natsHeaders();
-      Object.keys(headersObj).forEach(key => {
-        h.append(key, String(headersObj[key]));
-      });
-      return h;
     };
 
     // Helper: Build a ScheduleOptions fallback from the node's Schedule
@@ -227,7 +215,7 @@ module.exports = function (RED) {
               max_age: parseDuration(config.maxAge || '24h'),
               duplicate_window: parseDuration(config.duplicateWindow || '2m'),
               num_replicas: parseInt(config.replicas, 10) || 1,
-              discard: 'old', // Discard old messages when limits reached
+              discard: config.discard || 'old',
               max_consumers: parseInt(config.maxConsumers, 10) || -1,
               max_msgs_per_subject:
                 parseInt(config.maxMsgsPerSubject, 10) || -1,
@@ -838,7 +826,7 @@ module.exports = function (RED) {
               node.serverConfig.getTraceOptions()?.traceDestination;
             const buildItemOpts = item => {
               const opts = {};
-              const itemHeaders = buildNatsHeaders(item.headers);
+              const itemHeaders = toNats(item.headers);
               if (itemHeaders) opts.headers = itemHeaders;
               if (traceDestination) {
                 if (!opts.headers) opts.headers = natsHeaders();
@@ -956,7 +944,7 @@ module.exports = function (RED) {
         const payload = toPayload(msg.payload);
 
         // Prepare headers if provided
-        const msgHeaders = buildNatsHeaders(msg.headers);
+        const msgHeaders = toNats(msg.headers);
 
         // Pass native JetStreamPublishOptions through so new client options
         // don't require a new node release. Direct schedule aliases keep

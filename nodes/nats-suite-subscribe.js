@@ -2,6 +2,7 @@
 
 const { resolveServer } = require('../lib/connect');
 const { attachStatus } = require('../lib/status');
+const { fromNats } = require('../lib/headers');
 const { fromMsg } = require('../lib/payload');
 
 module.exports = function (RED) {
@@ -116,13 +117,7 @@ module.exports = function (RED) {
           }
         }
 
-        if (msg.headers) {
-          const headers = {};
-          for (const [key, values] of msg.headers) {
-            headers[key] = values.length === 1 ? values[0] : values;
-          }
-          send_message.headers = headers;
-        }
+        if (msg.headers) send_message.headers = fromNats(msg.headers);
 
         if (isDebug) {
           node.log(`[NATS-SUITE SUBSCRIBE] Sending output message`);

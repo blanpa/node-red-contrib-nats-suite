@@ -939,3 +939,173 @@ test('example 05-service.json imports, connects, and redeploys', async t => {
     'service-nats-stats',
   ]);
 });
+
+test('object nodes carry object headers through put, watch, list and get', async t => {
+  const skipReason = await ensureStackUp();
+  if (skipReason) {
+    t.skip(skipReason);
+    return;
+  }
+
+  const srv = uid('srv');
+  const bucket = uid('objhdr');
+  const watchId = uid('watch');
+  const watchDebug = uid('watchdbg');
+  const putId = uid('put');
+  const putDebug = uid('putdbg');
+  const readId = uid('read');
+  const readDebug = uid('readdbg');
+  const putA = uid('inja');
+  const putB = uid('injb');
+  const listInj = uid('injlist');
+  const getInj = uid('injget');
+
+  const debug = id => ({
+    id,
+    type: 'debug',
+    z: 'FLOW',
+    active: true,
+    tosidebar: true,
+    console: false,
+    complete: 'true',
+    wires: [],
+  });
+  const inject = (id, wireTo, props) => ({
+    id,
+    type: 'inject',
+    z: 'FLOW',
+    props,
+    repeat: '',
+    once: false,
+    payload: '',
+    payloadType: 'str',
+    wires: [[wireTo]],
+  });
+
+  const nodes = [
+    serverNode(srv),
+    {
+      id: watchId,
+      type: 'nats-suite-object-get',
+      z: 'FLOW',
+      server: srv,
+      bucket,
+      storage: 'memory',
+      replicas: 1,
+      operation: 'watch',
+      watchIgnoreDeletes: false,
+      watchIncludeHistory: false,
+      wires: [[watchDebug]],
+    },
+    debug(watchDebug),
+    {
+      id: putId,
+      type: 'nats-suite-object-put',
+      z: 'FLOW',
+      server: srv,
+      bucket,
+      operation: 'put',
+      storage: 'memory',
+      replicas: 1,
+      nameFrom: 'msg',
+      dataFrom: 'payload',
+      contentType: 'text/plain',
+      wires: [[putDebug]],
+    },
+    debug(putDebug),
+    {
+      id: readId,
+      type: 'nats-suite-object-get',
+      z: 'FLOW',
+      server: srv,
+      bucket,
+      storage: 'memory',
+      replicas: 1,
+      nameFrom: 'msg',
+      outputFormat: 'string',
+      wires: [[readDebug]],
+    },
+    debug(readDebug),
+    inject(putA, putId, [
+      { p: 'payload', v: 'hello', vt: 'str' },
+      { p: 'objectName', v: 'a.txt', vt: 'str' },
+      { p: 'metadata', v: '{"X-Meta":["one","two"]}', vt: 'json' },
+    ]),
+    inject(putB, putId, [
+      { p: 'payload', v: 'second', vt: 'str' },
+      { p: 'objectName', v: 'b.txt', vt: 'str' },
+    ]),
+    inject(listInj, readId, [{ p: 'operation', v: 'list', vt: 'str' }]),
+    inject(getInj, readId, [{ p: 'objectName', v: 'a.txt', vt: 'str' }]),
+  ];
+
+  const headersOfA = { 'content-type': 'text/plain', 'X-Meta': ['one', 'two'] };
+
+  const comms = connectComms();
+  let flowId;
+  try {
+    await comms.ready;
+    const serverReady = comms.waitForStatus(
+      srv,
+      s => s.fill === 'green',
+      20000
+    );
+    const watching = comms.waitForStatus(
+      watchId,
+      s => s.text === 'watching',
+      20000
+    );
+    flowId = await deployFlow(nodes);
+    await serverReady;
+    await watching;
+
+    // put: msg.info carries the object's fields, not the client's internals.
+    const putDone = comms.waitForDebug(putDebug, 10000);
+    const watchA = comms.waitForDebug(watchDebug, 10000);
+    await triggerInject(putA);
+    const putMsg = await putDone;
+    assert.equal(putMsg.info.name, 'a.txt');
+    assert.equal(putMsg.info.size, 5);
+    assert.equal(putMsg.info.bucket, bucket);
+    assert.deepEqual(putMsg.info.headers, headersOfA);
+
+    // watch: an event for an object with headers is delivered...
+    const eventA = await watchA;
+    assert.equal(eventA.objectName, 'a.txt');
+    assert.deepEqual(eventA.metadata, headersOfA);
+    assert.equal(eventA.info.name, 'a.txt');
+
+    // ...and the watcher keeps running for the next one.
+    const watchB = comms.waitForDebug(watchDebug, 10000);
+    await triggerInject(putB);
+    assert.equal((await watchB).objectName, 'b.txt');
+
+    // list: objects with headers are listed with their metadata.
+    const listed = comms.waitForDebug(readDebug, 10000);
+    await triggerInject(listInj);
+    const listMsg = await listed;
+    const byName = Object.fromEntries(listMsg.payload.map(o => [o.name, o]));
+    assert.deepEqual(Object.keys(byName).sort(), ['a.txt', 'b.txt']);
+    assert.deepEqual(byName['a.txt'].metadata, headersOfA);
+
+    // get: payload, msg.info and msg.metadata.
+    const got = comms.waitForDebug(readDebug, 10000);
+    await triggerInject(getInj);
+    const getMsg = await got;
+    assert.equal(getMsg.payload, 'hello');
+    assert.equal(getMsg.info.name, 'a.txt');
+    assert.equal(getMsg.info.size, 5);
+    assert.deepEqual(getMsg.metadata, headersOfA);
+  } finally {
+    await removeFlow(flowId);
+    comms.close();
+    const nc = await connectDirectNats();
+    try {
+      const os = await new Objm(nc).open(bucket);
+      await os.destroy();
+    } catch {
+      // The bucket may not exist if setup failed.
+    }
+    await closeNats(nc);
+  }
+});
