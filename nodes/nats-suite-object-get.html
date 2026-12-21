@@ -167,7 +167,7 @@
   - `list` - list all objects in the bucket
   - `watch` - emit one message per put/delete in the bucket, for as long as this node stays deployed
 
-  The mode can be overridden dynamically by setting `msg.operation` to `get`, `list`, or `watch`.
+  The mode can be overridden dynamically by setting `msg.operation` to `get`, `list`, or `watch`. Upper-case values such as `GET` or `PUT`, which the KV and Object nodes write into `msg.operation` to report what they did, are not read as an operation, so these nodes can be chained.
 
   ### Outputs
 

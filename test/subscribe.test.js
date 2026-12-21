@@ -76,14 +76,21 @@ test('subscribe serializes inbound NATS headers', async t => {
     headers.set('X-Test', 'yes');
     headers.append('X-Multi', 'one');
     headers.append('X-Multi', 'two');
+    headers.set('__proto__', 'proto-value');
     directNc.publish(headerSubject, JSON.stringify({ ok: true }), { headers });
     await directNc.flush();
 
     const headerMsg = await headerCaught;
-    assert.deepEqual(headerMsg.headers, {
-      'X-Test': 'yes',
-      'X-Multi': ['one', 'two'],
-    });
+    // Built from entries: an object literal would turn "__proto__" into a
+    // prototype instead of a key.
+    assert.deepEqual(
+      headerMsg.headers,
+      Object.fromEntries([
+        ['X-Test', 'yes'],
+        ['X-Multi', ['one', 'two']],
+        ['__proto__', 'proto-value'],
+      ])
+    );
   } finally {
     if (flowId) await deleteFlow(flowId).catch(() => {});
     comms.close();

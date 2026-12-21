@@ -1,5 +1,56 @@
 ## Changelog
 
+### Unreleased – bug fixes ported from the fork's 2.0.0
+
+These fixes follow bugs that Paul Deng found and fixed in
+[pauldeng/node-red-contrib-nats-suite](https://github.com/pauldeng/node-red-contrib-nats-suite)
+2.0.0. Thanks to @pauldeng. Each one was reproduced here first with a test against the real stack.
+The rest of the fork's 2.0.0 (Node.js 24, Node-RED 5, removed nodes and options) is not part of
+this release.
+
+#### Bug fixes
+
+- **KV Get:** "History Limit" returned the oldest revisions, so a limit of 1 returned the first
+  value ever written. It now returns the most recent revisions, oldest first.
+- **Stream Publisher:** creating a missing stream ignored the "Discard Policy" field and always
+  used `old`.
+- **Object Get:** `list` failed, and a watch stopped, as soon as an object in the bucket had
+  headers, for example a content type set by Object Put.
+- **Object Get / Object Put:** `msg.info` held the client's internal fields (`info`, `hdrs`)
+  instead of `name`, `size`, `chunks` and the other object fields that the help describes.
+- **Headers:** a header named `__proto__` was dropped on every path (publish, subscribe, stream
+  publish and consume, object metadata). An array value in `msg.headers` or `msg.metadata` is now
+  sent as several values of one header, the same shape in which received multi-value headers
+  arrive. Before, it was sent as one comma-joined value.
+- **KV Get / KV Put / Object Get / Object Put:** a burst of messages before the bucket was open
+  opened and created the bucket once per message. It is now opened once; a failed open is retried
+  by the next message.
+- **Stream Publisher:** a flow saved with 0.2.x, which has no "Schedule Type" field, logged
+  "Schedule Type is set but Delivery Target Subject is empty" on every message. A missing field
+  now means no schedule. Found by the new use-case tests.
+- **Chained nodes:** KV and Object nodes write what they did into `msg.operation` in upper case
+  (`GET`, `PUT`, `DEL`, …), and the next node read that label as its own operation. KV Put after
+  KV Get failed with "Unknown operation: GET", KV Get or Stream Publisher after KV Put with
+  "Unknown operation: PUT", and Object Get after Object Put ran `get` instead of its configured
+  operation. Upper-case values are no longer read as an operation, in every node that takes
+  `msg.operation`.
+
+#### Changes that need attention
+
+- **Server:** a configured TLS CA, certificate or key file that cannot be read now stops the
+  connection. The server node logs `Cannot read TLS <file kind>: <reason>` at deploy, and every
+  node that needs the connection reports the same error to Catch. Before, the file was skipped
+  silently and the node connected without it. Fix the path or clear the field.
+- **Object Get / Object Put:** a flow that read the internal `msg.info.info.size` reads
+  `msg.info.size` now.
+- **Publish / Stream Publisher / Object Put:** a receiver that split a comma-joined header value
+  sent from an array now gets one header value per array item. An empty array sends no header;
+  before, it sent the header with an empty value.
+- **All nodes that take `msg.operation`:** an upper-case value such as `GET` now runs the node's
+  configured operation. Before, the node rejected it as an unknown operation, except Object Get
+  and Object Put, which ran `get` / `put`. Operations are requested in lower case, as the help
+  shows.
+
 ### 0.3.0 – `@nats-io` v3 client, native reconnect, real-stack tests, Object Store and Service nodes
 
 This release merges the renovation work from Paul Deng's fork

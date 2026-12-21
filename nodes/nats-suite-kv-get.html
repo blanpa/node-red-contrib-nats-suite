@@ -168,7 +168,7 @@
       <label for="node-input-historyLimit"><i class="fa fa-list-ol"></i> History Limit</label>
       <input type="number" id="node-input-historyLimit" min="1" step="1" placeholder="1" style="width:70%">
     </div>
-    <div class="form-row form-tips" id="history-limit-tip" style="display:none;">Maximum number of history entries to return.</div>
+    <div class="form-row form-tips" id="history-limit-tip" style="display:none;">Number of most recent revisions to return, oldest first.</div>
   </div>
 
   <div id="watch-config">
@@ -221,7 +221,7 @@
   - `watch` - subscribe to key changes
   - `keys` - list all keys in the bucket
 
-  The mode can be overridden dynamically by setting `msg.operation` to `get`, `watch`, `keys` or `list`.
+  The mode can be overridden dynamically by setting `msg.operation` to `get`, `watch`, `keys` or `list`. Upper-case values such as `GET` or `PUT`, which the KV and Object nodes write into `msg.operation` to report what they did, are not read as an operation, so these nodes can be chained.
 
   ### Watch options
 

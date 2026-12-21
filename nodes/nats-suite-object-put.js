@@ -3,9 +3,12 @@
 require('../lib/webcrypto'); // Node 18: global Web Crypto for @nats-io/obj
 const { readFile } = require('node:fs/promises');
 const { Objm } = require('@nats-io/obj');
-const { nanos, headers: natsHeaders } = require('@nats-io/nats-core');
+const { nanos } = require('@nats-io/nats-core');
 const { resolveServer } = require('../lib/connect');
+const { requestedOperation } = require('../lib/operation');
 const { attachStatus } = require('../lib/status');
+const { toNats, objectInfo } = require('../lib/headers');
+const { once } = require('../lib/once');
 
 module.exports = function (RED) {
   function NatsObjectPutNode(config) {
@@ -23,7 +26,6 @@ module.exports = function (RED) {
     this.replicas = parseInt(config.replicas) || 1;
     this.compression = !!config.compression;
 
-    let objectStore = null;
     const isDebug = config.debug || this.serverConfig.debug || false;
 
     // Shared by put/delete/link - the "object name" field is resolved the
@@ -35,25 +37,11 @@ module.exports = function (RED) {
       return undefined;
     };
 
-    // ObjectInfo.headers is a MsgHdrs instance (@nats-io/nats-core), not a
-    // plain object - flatten it so msg.info stays JSON-serializable.
-    // ponytail: hdrs.get() returns only the last value per key, so a
-    // multi-valued header collapses to one string - matches how the rest of
-    // this codebase treats headers. Switch to hdrs.values(key) if a caller
-    // ever needs every value.
-    const headersToObject = hdrs => {
-      if (!hdrs) return {};
-      const obj = {};
-      for (const key of hdrs.keys()) obj[key] = hdrs.get(key);
-      return obj;
-    };
-
     // Helper: Get or create Object Store. Objm#create() is create-or-open
     // (a no-op if the bucket already exists), so it replaces the old
-    // try-bare-open-then-create fallback.
-    const getObjectStore = async () => {
-      if (objectStore) return objectStore;
-
+    // try-bare-open-then-create fallback. once() makes a burst of messages
+    // before the bucket is open share one open.
+    const getObjectStore = once(async () => {
       const nc = await node.serverConfig.getConnection();
       const createOptions = {
         description: node.description || undefined,
@@ -68,9 +56,8 @@ module.exports = function (RED) {
         if (createOptions[key] === undefined) delete createOptions[key];
       });
 
-      objectStore = await new Objm(nc).create(node.bucket, createOptions);
-      return objectStore;
-    };
+      return new Objm(nc).create(node.bucket, createOptions);
+    });
 
     // Bucket Management Operations. Returns null on success, or the error
     // to report via done(err) - the caller sends msg itself in both cases.
@@ -79,7 +66,7 @@ module.exports = function (RED) {
         const nc = await node.serverConfig.getConnection();
         const objm = new Objm(nc);
 
-        const operation = msg.operation || config.operation || 'put';
+        const operation = requestedOperation(msg) || config.operation || 'put';
         const bucketName = msg.bucket || node.bucket || '';
 
         if (!bucketName && operation !== 'bucket-list') {
@@ -231,7 +218,7 @@ module.exports = function (RED) {
       let operation = 'put';
       try {
         // Check if this is a bucket management operation
-        operation = msg.operation || config.operation || 'put';
+        operation = requestedOperation(msg) || config.operation || 'put';
 
         if (
           [
@@ -292,7 +279,7 @@ module.exports = function (RED) {
             );
           }
 
-          msg.info = { ...info, headers: headersToObject(info.headers) };
+          msg.info = objectInfo(info);
           msg.operation = 'LINK';
           msg.objectName = objectName;
           msg.bucket = node.bucket;
@@ -383,11 +370,12 @@ module.exports = function (RED) {
           }
         }
 
-        // Prepare metadata
-        const metadata = {};
-        if (msg.metadata && typeof msg.metadata === 'object') {
-          Object.assign(metadata, msg.metadata);
-        }
+        // Prepare metadata. A spread defines own keys, so a "__proto__"
+        // metadata key stays a header name.
+        const metadata =
+          msg.metadata && typeof msg.metadata === 'object'
+            ? { ...msg.metadata }
+            : {};
         if (config.description) {
           metadata.description = config.description;
         }
@@ -400,19 +388,13 @@ module.exports = function (RED) {
         // Upload object. putBlob() takes the fully-buffered bytes directly;
         // put() wants a ReadableStream, which we don't have here. headers
         // must be a MsgHdrs instance, not a plain object.
-        let msgHeaders;
-        const headerEntries = Object.entries(metadata).filter(
-          ([k]) => k !== 'description'
-        );
-        if (headerEntries.length > 0) {
-          msgHeaders = natsHeaders();
-          headerEntries.forEach(([k, v]) => msgHeaders.set(k, String(v)));
-        }
+        const { description, ...headerFields } = metadata;
+        const msgHeaders = toNats(headerFields);
 
         const info = await os.putBlob(
           {
             name: objectName,
-            description: metadata.description,
+            description,
             headers: msgHeaders,
           },
           data
@@ -424,7 +406,7 @@ module.exports = function (RED) {
           );
         }
 
-        msg.info = { ...info, headers: headersToObject(info.headers) };
+        msg.info = objectInfo(info);
         msg.operation = 'PUT';
         msg.objectName = objectName;
         msg.bucket = node.bucket;

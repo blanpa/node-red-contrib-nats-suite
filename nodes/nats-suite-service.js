@@ -3,6 +3,7 @@
 const { Svcm } = require('@nats-io/services');
 const { jetstreamManager } = require('@nats-io/jetstream');
 const { resolveServer } = require('../lib/connect');
+const { requestedOperation } = require('../lib/operation');
 const { attachStatus } = require('../lib/status');
 
 module.exports = function (RED) {
@@ -874,7 +875,10 @@ module.exports = function (RED) {
 
         // For other modes, handle operations normally
         const operation =
-          msg.operation || config.operation || config.mode || 'discover';
+          requestedOperation(msg) ||
+          config.operation ||
+          config.mode ||
+          'discover';
 
         switch (operation) {
           case 'start':

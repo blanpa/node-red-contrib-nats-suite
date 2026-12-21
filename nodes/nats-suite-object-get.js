@@ -4,7 +4,10 @@ require('../lib/webcrypto'); // Node 18: global Web Crypto for @nats-io/obj
 const { Objm } = require('@nats-io/obj');
 const { nanos } = require('@nats-io/nats-core');
 const { resolveServer } = require('../lib/connect');
+const { requestedOperation } = require('../lib/operation');
 const { attachStatus } = require('../lib/status');
+const { fromNats, objectInfo } = require('../lib/headers');
+const { once } = require('../lib/once');
 
 module.exports = function (RED) {
   function NatsObjectGetNode(config) {
@@ -22,7 +25,6 @@ module.exports = function (RED) {
     this.replicas = parseInt(config.replicas) || 1;
     this.compression = !!config.compression;
 
-    let objectStore = null;
     let watcher = null;
     let watchTask = null;
     let watchSetupTask = null;
@@ -42,24 +44,11 @@ module.exports = function (RED) {
       },
     });
 
-    // ObjectInfo.headers is a MsgHdrs instance (@nats-io/nats-core), not a
-    // plain object - flatten it for msg.metadata.
-    // ponytail: hdrs.get() returns only the last value per key, so a
-    // multi-valued header collapses to one string - matches how the rest of
-    // this codebase treats headers. Switch to hdrs.values(key) if a caller
-    // ever needs every value.
-    const headersToObject = hdrs => {
-      if (!hdrs) return {};
-      const obj = {};
-      for (const key of hdrs.keys()) obj[key] = hdrs.get(key);
-      return obj;
-    };
-
     // Objm#create() is create-or-open (a no-op if the bucket already
     // exists), so it replaces the old try-bare-open-then-create fallback.
-    const getObjectStore = async () => {
-      if (objectStore) return objectStore;
-
+    // once() makes a burst of messages before the bucket is open share one
+    // open.
+    const getObjectStore = once(async () => {
       const nc = await node.serverConfig.getConnection();
       const createOptions = {
         description: node.description || undefined,
@@ -74,9 +63,8 @@ module.exports = function (RED) {
         if (createOptions[key] === undefined) delete createOptions[key];
       });
 
-      objectStore = await new Objm(nc).create(node.bucket, createOptions);
-      return objectStore;
-    };
+      return new Objm(nc).create(node.bucket, createOptions);
+    });
 
     // Helper: Start watching the bucket for object changes. Mirrors
     // nats-suite-kv-get.js's startWatch/stopWatch shape exactly.
@@ -114,9 +102,9 @@ module.exports = function (RED) {
                   operation: 'WATCH',
                   objectName: info.name,
                   bucket: node.bucket,
-                  info: { ...info, headers: headersToObject(info.headers) },
+                  info: objectInfo(info),
                   size: info.size,
-                  metadata: headersToObject(info.headers),
+                  metadata: fromNats(info.headers),
                   isUpdate: info.isUpdate,
                   deleted: info.deleted,
                   _watchEvent: true,
@@ -204,7 +192,7 @@ module.exports = function (RED) {
       let operation = 'get';
       try {
         // Check if this is a list or watch operation
-        operation = msg.operation || config.operation || 'get';
+        operation = requestedOperation(msg) || config.operation || 'get';
 
         if (operation === 'watch') {
           if (!isWatching) await startWatch();
@@ -223,7 +211,7 @@ module.exports = function (RED) {
               size: obj.size,
               chunks: obj.chunks,
               mtime: obj.mtime,
-              metadata: headersToObject(obj.headers),
+              metadata: fromNats(obj.headers),
             });
           }
 
@@ -294,12 +282,12 @@ module.exports = function (RED) {
           msg.payload = data;
         }
 
-        msg.info = { ...obj.info, headers: headersToObject(obj.info.headers) };
+        msg.info = objectInfo(obj.info);
         msg.operation = 'GET';
         msg.objectName = objectName;
         msg.bucket = node.bucket;
         msg.size = obj.info.size;
-        msg.metadata = headersToObject(obj.info.headers);
+        msg.metadata = fromNats(obj.info.headers);
 
         if (isDebug) {
           node.log(
@@ -335,7 +323,7 @@ module.exports = function (RED) {
         closeError = err;
       } finally {
         this.serverConfig.unregisterConnectionUser(node.id);
-        objectStore = null;
+        getObjectStore.reset();
         node.status({});
         done(closeError);
       }

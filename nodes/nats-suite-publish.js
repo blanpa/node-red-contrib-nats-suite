@@ -1,8 +1,9 @@
 'use strict';
 
-const { TimeoutError, headers: natsHeaders } = require('@nats-io/nats-core');
+const { TimeoutError } = require('@nats-io/nats-core');
 const { resolveServer } = require('../lib/connect');
 const { attachStatus } = require('../lib/status');
+const { fromNats, toNats } = require('../lib/headers');
 
 module.exports = function (RED) {
   function NatsPublishNode(config) {
@@ -79,28 +80,23 @@ module.exports = function (RED) {
       }
     }
 
-    // Merge static config headers with dynamic msg.headers into a NATS MsgHdrs
+    // Merge static config headers with dynamic msg.headers into a NATS MsgHdrs.
+    // The spreads define own keys, so a "__proto__" header stays a header.
     function buildHeaders(msg) {
       if (!config.enableHeaders) return undefined;
-      const headersObj = {};
+      let staticHeaders;
       if (config.headers && config.headers.trim() !== '') {
         try {
-          Object.assign(headersObj, JSON.parse(config.headers));
+          staticHeaders = JSON.parse(config.headers);
         } catch (err) {
           node.warn(
             `[NATS-SUITE PUBLISH] Failed to parse static headers: ${err.message}`
           );
         }
       }
-      if (msg.headers && typeof msg.headers === 'object') {
-        Object.assign(headersObj, msg.headers);
-      }
-      if (Object.keys(headersObj).length === 0) return undefined;
-      const msgHeaders = natsHeaders();
-      Object.keys(headersObj).forEach(key =>
-        msgHeaders.append(key, String(headersObj[key]))
-      );
-      return msgHeaders;
+      const dynamicHeaders =
+        msg.headers && typeof msg.headers === 'object' ? msg.headers : {};
+      return toNats({ ...staticHeaders, ...dynamicHeaders });
     }
 
     // Briefly show a transient status, then fall back to 'connected'
@@ -320,16 +316,9 @@ module.exports = function (RED) {
           } catch {
             replyPayload = m.string();
           }
-          let replyHeaders;
-          if (m.headers) {
-            replyHeaders = {};
-            for (const [key, values] of m.headers) {
-              replyHeaders[key] = values.length === 1 ? values[0] : values;
-            }
-          }
           replies.push({
             payload: replyPayload,
-            headers: replyHeaders,
+            headers: m.headers ? fromNats(m.headers) : undefined,
             subject: m.subject,
           });
         }

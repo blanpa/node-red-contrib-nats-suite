@@ -523,3 +523,247 @@ test('kv-get: watch-mode close is awaited with no leaked watcher on immediate re
     }
   }
 });
+
+test('server: a TLS file that cannot be read stops the connection and reaches Catch with the reason', async t => {
+  if (!(await checkStack(t))) return;
+
+  const id = uid('tls-');
+  const srv = `${id}srv`;
+  const put = `${id}put`;
+  const inj = `${id}inj`;
+  const cat = `${id}cat`;
+  const dbg = `${id}dbg`;
+  const missing = `/nonexistent/${id}/ca.pem`;
+
+  const nodes = [
+    serverNode(srv, { enableTLS: true, tlsCaFile: missing }),
+    {
+      id: put,
+      type: 'nats-suite-kv-put',
+      z: 'FLOW',
+      server: srv,
+      bucket: uid('contracts_tls'),
+      storage: 'memory',
+      replicas: 1,
+      operation: 'put',
+      keyFrom: 'config',
+      key: 'k',
+      valueFrom: 'config',
+      value: 'v',
+      debug: false,
+      wires: [[]],
+    },
+    injectNode(inj, put, [{ p: 'payload', v: 'probe', vt: 'str' }]),
+    catchNode(cat, [put], dbg),
+    debugNode(dbg),
+  ];
+
+  const comms = connectComms();
+  let flowId;
+  try {
+    await comms.ready;
+    const disconnected = comms.waitForStatus(srv, d => d.fill === 'red', 15000);
+    flowId = await deployFlow(nodes);
+    await disconnected;
+
+    const caught = comms.waitForDebug(dbg, 8000);
+    await triggerInject(inj);
+    const caughtMsg = await caught;
+
+    assert.match(caughtMsg.error.message, /Cannot read TLS CA certificate/);
+    assert.match(caughtMsg.error.message, /ENOENT/);
+    assert.ok(
+      caughtMsg.error.message.includes(missing),
+      'the message names the file'
+    );
+  } finally {
+    if (flowId) await ignoreFailure(deleteFlow(flowId));
+    comms.close();
+  }
+});
+
+test('server: an unreadable TLS client certificate or key is named in the error, each on its own', async t => {
+  if (!(await checkStack(t))) return;
+
+  const id = uid('tlsck-');
+  const certFile = `/nonexistent/${id}/client-cert.pem`;
+  const keyFile = `/nonexistent/${id}/client-key.pem`;
+  const cases = [
+    {
+      name: 'cert',
+      server: {
+        tlsCertFile: certFile,
+        tlsKeyFile: '/data/certs/server-key.pem',
+      },
+      expect: /Cannot read TLS client certificate: ENOENT/,
+      file: certFile,
+    },
+    {
+      name: 'key',
+      server: {
+        tlsCertFile: '/data/certs/server-cert.pem',
+        tlsKeyFile: keyFile,
+      },
+      expect: /Cannot read TLS client key: ENOENT/,
+      file: keyFile,
+    },
+  ];
+
+  const nodes = [];
+  for (const c of cases) {
+    const p = `${id}${c.name}`;
+    nodes.push(
+      serverNode(`${p}srv`, {
+        enableTLS: true,
+        tlsCaFile: '/data/certs/ca.pem',
+        tlsRejectUnauthorized: false,
+        ...c.server,
+      }),
+      {
+        id: `${p}put`,
+        type: 'nats-suite-kv-put',
+        z: 'FLOW',
+        server: `${p}srv`,
+        bucket: uid('contracts_tlsck'),
+        storage: 'memory',
+        replicas: 1,
+        operation: 'put',
+        keyFrom: 'config',
+        key: 'k',
+        valueFrom: 'config',
+        value: 'v',
+        debug: false,
+        wires: [[]],
+      },
+      injectNode(`${p}inj`, `${p}put`, [
+        { p: 'payload', v: 'probe', vt: 'str' },
+      ]),
+      catchNode(`${p}cat`, [`${p}put`], `${p}dbg`),
+      debugNode(`${p}dbg`)
+    );
+  }
+
+  const comms = connectComms();
+  let flowId;
+  try {
+    await comms.ready;
+    const stopped = cases.map(c =>
+      comms.waitForStatus(`${id}${c.name}srv`, d => d.fill === 'red', 15000)
+    );
+    flowId = await deployFlow(nodes);
+    await Promise.all(stopped);
+
+    for (const c of cases) {
+      const caught = comms.waitForDebug(`${id}${c.name}dbg`, 8000);
+      await triggerInject(`${id}${c.name}inj`);
+      const { error } = await caught;
+      assert.match(error.message, c.expect, c.name);
+      assert.ok(error.message.includes(c.file), `${c.name}: names the file`);
+    }
+  } finally {
+    if (flowId) await ignoreFailure(deleteFlow(flowId));
+    comms.close();
+  }
+});
+
+test('server: TLS file paths are ignored while TLS is off; with verification on, the configured CA decides whether the server is trusted', async t => {
+  if (!(await checkStack(t))) return;
+
+  const id = uid('tlsok-');
+  const off = `${id}off`;
+  const on = `${id}on`;
+  const wrong = `${id}wrong`;
+  const bucket = uid('contracts_tlsok');
+
+  const kvPut = (p, srv) => ({
+    id: `${p}put`,
+    type: 'nats-suite-kv-put',
+    z: 'FLOW',
+    server: srv,
+    bucket,
+    storage: 'memory',
+    replicas: 1,
+    operation: 'put',
+    keyFrom: 'config',
+    key: p === off ? 'off' : 'on',
+    valueFrom: 'config',
+    value: 'v',
+    debug: false,
+    wires: [[`${p}dbg`]],
+  });
+
+  const nodes = [
+    // Leftover paths from an earlier TLS setup must not matter while TLS is off.
+    serverNode(`${off}srv`, {
+      enableTLS: false,
+      tlsCaFile: `/nonexistent/${id}/ca.pem`,
+      tlsCertFile: `/nonexistent/${id}/cert.pem`,
+      tlsKeyFile: `/nonexistent/${id}/key.pem`,
+    }),
+    kvPut(off, `${off}srv`),
+    debugNode(`${off}dbg`),
+    injectNode(`${off}inj`, `${off}put`, [{ p: 'payload', v: 'x', vt: 'str' }]),
+    // The dev stack's CA, certificate and key (config/certs, mounted at
+    // /data/certs; renew with config/certs/generate.sh). The server certificate
+    // is verified against the CA. The server asks for no client certificate,
+    // so cert and key only prove they are read and accepted as a pair.
+    serverNode(`${on}srv`, {
+      enableTLS: true,
+      tlsCaFile: '/data/certs/ca.pem',
+      tlsCertFile: '/data/certs/server-cert.pem',
+      tlsKeyFile: '/data/certs/server-key.pem',
+      tlsRejectUnauthorized: true,
+    }),
+    kvPut(on, `${on}srv`),
+    debugNode(`${on}dbg`),
+    injectNode(`${on}inj`, `${on}put`, [{ p: 'payload', v: 'x', vt: 'str' }]),
+    // The server's own certificate is not the CA that signed it: with
+    // verification on, the server must not be trusted.
+    serverNode(`${wrong}srv`, {
+      enableTLS: true,
+      tlsCaFile: '/data/certs/server-cert.pem',
+      tlsRejectUnauthorized: true,
+    }),
+    kvPut(wrong, `${wrong}srv`),
+    debugNode(`${wrong}dbg`),
+  ];
+
+  const comms = connectComms();
+  let flowId;
+  try {
+    await comms.ready;
+    const connected = [off, on].map(p =>
+      comms.waitForStatus(`${p}srv`, d => d.fill === 'green', 20000)
+    );
+    // Whichever comes first: a connection, or the second failed attempt.
+    const untrusted = comms.waitForStatus(
+      `${wrong}srv`,
+      d => d.fill === 'green' || d.text === 'disconnected (2)',
+      20000
+    );
+    flowId = await deployFlow(nodes);
+    await Promise.all(connected);
+    assert.equal(
+      (await untrusted).text,
+      'disconnected (2)',
+      'a server certificate the CA did not sign is not trusted'
+    );
+
+    for (const p of [off, on]) {
+      const put = comms.waitForDebug(`${p}dbg`, 10000);
+      await triggerInject(`${p}inj`);
+      assert.equal((await put).operation, 'PUT', `${p} puts`);
+    }
+  } finally {
+    if (flowId) await ignoreFailure(deleteFlow(flowId));
+    comms.close();
+    const nc = await connectDirectNats();
+    try {
+      await (await new Kvm(nc).open(bucket)).destroy();
+    } catch {
+      // The bucket may not exist if setup failed.
+    } finally {
+      await ignoreFailure(nc.close());
+    }
+  }
+});

@@ -791,7 +791,7 @@ seq, duplicate }`) from the commit call.
 
   This node provides comprehensive JetStream stream management alongside message publishing. When publishing, messages receive acknowledgments and sequence numbers. The stream is automatically created on startup if it doesn't exist, with configuration from the node settings.
 
-  For advanced use cases, stream operations can be performed programmatically by setting `msg.operation` to the desired action. Stream configurations can be provided either as individual message properties or as a complete NATS-native configuration object in `msg.payload`.
+  For advanced use cases, stream operations can be performed programmatically by setting `msg.operation` to the desired action. Upper-case values such as `GET` or `PUT`, which the KV and Object nodes write into `msg.operation` to report what they did, are not read as an operation, so these nodes can be chained. Stream configurations can be provided either as individual message properties or as a complete NATS-native configuration object in `msg.payload`.
 
   For more information about NATS JetStream stream configuration, see the [NATS JetStream Streams Documentation](https://docs.nats.io/nats-concepts/jetstream/streams).
 </script>

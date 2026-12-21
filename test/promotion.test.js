@@ -17,6 +17,7 @@ const {
   deleteFlow,
   triggerInject,
   connectComms,
+  collectDebugMessages,
   connectDirectNats,
   serverNode,
 } = require('./lib/harness');
@@ -938,4 +939,497 @@ test('example 05-service.json imports, connects, and redeploys', async t => {
     'service-health',
     'service-nats-stats',
   ]);
+});
+
+test('object nodes carry object headers through put, watch, list and get', async t => {
+  const skipReason = await ensureStackUp();
+  if (skipReason) {
+    t.skip(skipReason);
+    return;
+  }
+
+  const srv = uid('srv');
+  const bucket = uid('objhdr');
+  const watchId = uid('watch');
+  const watchDebug = uid('watchdbg');
+  const putId = uid('put');
+  const putDebug = uid('putdbg');
+  const readId = uid('read');
+  const readDebug = uid('readdbg');
+  const putA = uid('inja');
+  const putB = uid('injb');
+  const listInj = uid('injlist');
+  const getInj = uid('injget');
+
+  const debug = id => ({
+    id,
+    type: 'debug',
+    z: 'FLOW',
+    active: true,
+    tosidebar: true,
+    console: false,
+    complete: 'true',
+    wires: [],
+  });
+  const inject = (id, wireTo, props) => ({
+    id,
+    type: 'inject',
+    z: 'FLOW',
+    props,
+    repeat: '',
+    once: false,
+    payload: '',
+    payloadType: 'str',
+    wires: [[wireTo]],
+  });
+
+  const nodes = [
+    serverNode(srv),
+    {
+      id: watchId,
+      type: 'nats-suite-object-get',
+      z: 'FLOW',
+      server: srv,
+      bucket,
+      storage: 'memory',
+      replicas: 1,
+      operation: 'watch',
+      watchIgnoreDeletes: false,
+      watchIncludeHistory: false,
+      wires: [[watchDebug]],
+    },
+    debug(watchDebug),
+    {
+      id: putId,
+      type: 'nats-suite-object-put',
+      z: 'FLOW',
+      server: srv,
+      bucket,
+      operation: 'put',
+      storage: 'memory',
+      replicas: 1,
+      nameFrom: 'msg',
+      dataFrom: 'payload',
+      contentType: 'text/plain',
+      wires: [[putDebug]],
+    },
+    debug(putDebug),
+    {
+      id: readId,
+      type: 'nats-suite-object-get',
+      z: 'FLOW',
+      server: srv,
+      bucket,
+      storage: 'memory',
+      replicas: 1,
+      nameFrom: 'msg',
+      outputFormat: 'string',
+      wires: [[readDebug]],
+    },
+    debug(readDebug),
+    inject(putA, putId, [
+      { p: 'payload', v: 'hello', vt: 'str' },
+      { p: 'objectName', v: 'a.txt', vt: 'str' },
+      { p: 'metadata', v: '{"X-Meta":["one","two"]}', vt: 'json' },
+    ]),
+    inject(putB, putId, [
+      { p: 'payload', v: 'second', vt: 'str' },
+      { p: 'objectName', v: 'b.txt', vt: 'str' },
+    ]),
+    inject(listInj, readId, [{ p: 'operation', v: 'list', vt: 'str' }]),
+    inject(getInj, readId, [{ p: 'objectName', v: 'a.txt', vt: 'str' }]),
+  ];
+
+  const headersOfA = { 'content-type': 'text/plain', 'X-Meta': ['one', 'two'] };
+
+  const comms = connectComms();
+  let flowId;
+  try {
+    await comms.ready;
+    const serverReady = comms.waitForStatus(
+      srv,
+      s => s.fill === 'green',
+      20000
+    );
+    const watching = comms.waitForStatus(
+      watchId,
+      s => s.text === 'watching',
+      20000
+    );
+    flowId = await deployFlow(nodes);
+    await serverReady;
+    await watching;
+
+    // put: msg.info carries the object's fields, not the client's internals.
+    const putDone = comms.waitForDebug(putDebug, 10000);
+    const watchA = comms.waitForDebug(watchDebug, 10000);
+    await triggerInject(putA);
+    const putMsg = await putDone;
+    assert.equal(putMsg.info.name, 'a.txt');
+    assert.equal(putMsg.info.size, 5);
+    assert.equal(putMsg.info.bucket, bucket);
+    assert.deepEqual(putMsg.info.headers, headersOfA);
+
+    // watch: an event for an object with headers is delivered...
+    const eventA = await watchA;
+    assert.equal(eventA.objectName, 'a.txt');
+    assert.deepEqual(eventA.metadata, headersOfA);
+    assert.equal(eventA.info.name, 'a.txt');
+
+    // ...and the watcher keeps running for the next one.
+    const watchB = comms.waitForDebug(watchDebug, 10000);
+    await triggerInject(putB);
+    assert.equal((await watchB).objectName, 'b.txt');
+
+    // list: objects with headers are listed with their metadata.
+    const listed = comms.waitForDebug(readDebug, 10000);
+    await triggerInject(listInj);
+    const listMsg = await listed;
+    const byName = Object.fromEntries(listMsg.payload.map(o => [o.name, o]));
+    assert.deepEqual(Object.keys(byName).sort(), ['a.txt', 'b.txt']);
+    assert.deepEqual(byName['a.txt'].metadata, headersOfA);
+
+    // get: payload, msg.info and msg.metadata.
+    const got = comms.waitForDebug(readDebug, 10000);
+    await triggerInject(getInj);
+    const getMsg = await got;
+    assert.equal(getMsg.payload, 'hello');
+    assert.equal(getMsg.info.name, 'a.txt');
+    assert.equal(getMsg.info.size, 5);
+    assert.deepEqual(getMsg.metadata, headersOfA);
+  } finally {
+    await removeFlow(flowId);
+    comms.close();
+    const nc = await connectDirectNats();
+    try {
+      const os = await new Objm(nc).open(bucket);
+      await os.destroy();
+    } catch {
+      // The bucket may not exist if setup failed.
+    }
+    await closeNats(nc);
+  }
+});
+
+test('object put/get/link: msg.info has exactly the documented fields; description, content type and missing headers are exact', async t => {
+  const skipReason = await ensureStackUp();
+  if (skipReason) {
+    t.skip(skipReason);
+    return;
+  }
+
+  const srv = uid('srv');
+  const bucket = uid('objexact');
+  const putId = uid('put');
+  const putDebug = uid('putdbg');
+  const getId = uid('get');
+  const getDebug = uid('getdbg');
+  const inj = Object.fromEntries(
+    ['report', 'plain', 'link', 'getReport', 'getPlain', 'getLink', 'list'].map(
+      k => [k, uid(`inj${k}`)]
+    )
+  );
+
+  const debug = id => ({
+    id,
+    type: 'debug',
+    z: 'FLOW',
+    active: true,
+    tosidebar: true,
+    console: false,
+    complete: 'true',
+    wires: [],
+  });
+  const inject = (id, wireTo, props) => ({
+    id,
+    type: 'inject',
+    z: 'FLOW',
+    props,
+    repeat: '',
+    once: false,
+    payload: '',
+    payloadType: 'str',
+    wires: [[wireTo]],
+  });
+
+  const nodes = [
+    serverNode(srv),
+    {
+      id: putId,
+      type: 'nats-suite-object-put',
+      z: 'FLOW',
+      server: srv,
+      bucket,
+      operation: 'put',
+      storage: 'memory',
+      replicas: 1,
+      nameFrom: 'msg',
+      dataFrom: 'payload',
+      contentType: '',
+      wires: [[putDebug]],
+    },
+    debug(putDebug),
+    {
+      id: getId,
+      type: 'nats-suite-object-get',
+      z: 'FLOW',
+      server: srv,
+      bucket,
+      storage: 'memory',
+      replicas: 1,
+      nameFrom: 'msg',
+      outputFormat: 'string',
+      wires: [[getDebug]],
+    },
+    debug(getDebug),
+    inject(inj.report, putId, [
+      { p: 'payload', v: 'report body', vt: 'str' },
+      { p: 'objectName', v: 'report.pdf', vt: 'str' },
+      { p: 'contentType', v: 'application/pdf', vt: 'str' },
+      {
+        p: 'metadata',
+        v: '{"description":"Quarterly report","X-Owner":"ops"}',
+        vt: 'json',
+      },
+    ]),
+    inject(inj.plain, putId, [
+      { p: 'payload', v: 'plain', vt: 'str' },
+      { p: 'objectName', v: 'plain.txt', vt: 'str' },
+    ]),
+    inject(inj.link, putId, [
+      { p: 'operation', v: 'link', vt: 'str' },
+      { p: 'objectName', v: 'latest', vt: 'str' },
+      { p: 'targetName', v: 'report.pdf', vt: 'str' },
+    ]),
+    inject(inj.getReport, getId, [
+      { p: 'objectName', v: 'report.pdf', vt: 'str' },
+    ]),
+    inject(inj.getPlain, getId, [
+      { p: 'objectName', v: 'plain.txt', vt: 'str' },
+    ]),
+    inject(inj.getLink, getId, [{ p: 'objectName', v: 'latest', vt: 'str' }]),
+    inject(inj.list, getId, [{ p: 'operation', v: 'list', vt: 'str' }]),
+  ];
+
+  const infoFields = [
+    'bucket',
+    'chunks',
+    'deleted',
+    'description',
+    'digest',
+    'headers',
+    'metadata',
+    'mtime',
+    'name',
+    'nuid',
+    'options',
+    'revision',
+    'size',
+  ];
+  // The debug sidebar drops undefined fields, so compare the keys it shows.
+  const shownKeys = info => Object.keys(info).sort();
+  const reportHeaders = {
+    'X-Owner': 'ops',
+    'content-type': 'application/pdf',
+  };
+
+  const comms = connectComms();
+  let flowId;
+  const run = async (injectId, debugId) => {
+    const got = comms.waitForDebug(debugId, 10000);
+    await triggerInject(injectId);
+    return got;
+  };
+  try {
+    await comms.ready;
+    const serverReady = comms.waitForStatus(
+      srv,
+      s => s.fill === 'green',
+      20000
+    );
+    flowId = await deployFlow(nodes);
+    await serverReady;
+
+    const put = await run(inj.report, putDebug);
+    assert.equal(put.operation, 'PUT');
+    assert.equal(put.size, 11);
+    assert.equal(put.chunks, 1);
+    assert.ok(
+      shownKeys(put.info).every(k => infoFields.includes(k)),
+      `no client internals in msg.info: ${shownKeys(put.info)}`
+    );
+    assert.equal(put.info.info, undefined);
+    assert.equal(put.info.hdrs, undefined);
+    assert.equal(put.info.name, 'report.pdf');
+    assert.equal(put.info.bucket, bucket);
+    assert.equal(put.info.size, 11);
+    assert.equal(put.info.chunks, 1);
+    assert.equal(put.info.deleted, false);
+    assert.equal(put.info.description, 'Quarterly report');
+    assert.match(put.info.digest, /^SHA-256=/);
+    assert.ok(!Number.isNaN(Date.parse(put.info.mtime)), 'mtime is a date');
+    assert.equal(typeof put.info.nuid, 'string');
+    assert.deepEqual(
+      put.info.headers,
+      reportHeaders,
+      'description is a field, not a header; msg.contentType wins'
+    );
+
+    const plain = await run(inj.plain, putDebug);
+    assert.deepEqual(plain.info.headers, {}, 'no headers -> {}');
+    assert.ok(!plain.info.description, 'no description');
+
+    const link = await run(inj.link, putDebug);
+    assert.equal(link.operation, 'LINK');
+    assert.equal(link.info.name, 'latest');
+    assert.equal(link.info.info, undefined);
+    assert.deepEqual(link.info.options.link, {
+      bucket,
+      name: 'report.pdf',
+    });
+
+    const getReport = await run(inj.getReport, getDebug);
+    assert.equal(getReport.payload, 'report body');
+    assert.deepEqual(getReport.metadata, reportHeaders);
+    assert.equal(getReport.info.description, 'Quarterly report');
+    assert.equal(getReport.info.digest, put.info.digest);
+    assert.equal(getReport.info.info, undefined);
+
+    const getPlain = await run(inj.getPlain, getDebug);
+    assert.equal(getPlain.payload, 'plain');
+    assert.deepEqual(getPlain.metadata, {});
+
+    const viaLink = await run(inj.getLink, getDebug);
+    assert.equal(viaLink.payload, 'report body', 'a get follows the link');
+
+    const list = await run(inj.list, getDebug);
+    const byName = Object.fromEntries(list.payload.map(o => [o.name, o]));
+    assert.deepEqual(byName['report.pdf'].metadata, reportHeaders);
+    assert.deepEqual(byName['plain.txt'].metadata, {});
+    assert.equal(byName['report.pdf'].size, 11);
+  } finally {
+    await removeFlow(flowId);
+    comms.close();
+    const nc = await connectDirectNats();
+    try {
+      const os = await new Objm(nc).open(bucket);
+      await os.destroy();
+    } catch {
+      // The bucket may not exist if setup failed.
+    }
+    await closeNats(nc);
+  }
+});
+
+test('object put: a burst of messages before the bucket is open opens it once', async t => {
+  const skipReason = await ensureStackUp();
+  if (skipReason) {
+    t.skip(skipReason);
+    return;
+  }
+
+  const srv = uid('srv');
+  const bucket = uid('objburst');
+  const fn = uid('fn');
+  const putId = uid('put');
+  const putDebug = uid('putdbg');
+  const injId = uid('inj');
+  const burst = 20;
+
+  const nodes = [
+    serverNode(srv),
+    {
+      id: fn,
+      type: 'function',
+      z: 'FLOW',
+      name: '',
+      func: `for (let i = 0; i < ${burst}; i++) node.send({ objectName: 'o' + i, payload: 'data' + i });\nreturn null;`,
+      outputs: 1,
+      noerr: 0,
+      initialize: '',
+      finalize: '',
+      libs: [],
+      wires: [[putId]],
+    },
+    {
+      id: putId,
+      type: 'nats-suite-object-put',
+      z: 'FLOW',
+      server: srv,
+      bucket,
+      operation: 'put',
+      storage: 'memory',
+      replicas: 1,
+      nameFrom: 'msg',
+      dataFrom: 'payload',
+      contentType: '',
+      wires: [[putDebug]],
+    },
+    {
+      id: putDebug,
+      type: 'debug',
+      z: 'FLOW',
+      active: true,
+      tosidebar: true,
+      console: false,
+      complete: 'true',
+      wires: [],
+    },
+    {
+      id: injId,
+      type: 'inject',
+      z: 'FLOW',
+      props: [{ p: 'payload' }],
+      repeat: '',
+      once: false,
+      payload: '',
+      payloadType: 'str',
+      wires: [[fn]],
+    },
+  ];
+
+  const spyNc = await connectDirectNats();
+  const creates = spyNc.subscribe(`$JS.API.STREAM.CREATE.OBJ_${bucket}`);
+  let createCount = 0;
+  const counting = (async () => {
+    for await (const m of creates) {
+      void m;
+      createCount++;
+    }
+  })();
+  await spyNc.flush();
+
+  const comms = connectComms();
+  let flowId;
+  try {
+    await comms.ready;
+    const serverReady = comms.waitForStatus(
+      srv,
+      s => s.fill === 'green',
+      20000
+    );
+    const puts = collectDebugMessages(putDebug, burst, 20000);
+    flowId = await deployFlow(nodes);
+    await serverReady;
+
+    await triggerInject(injId);
+    await puts;
+    await spyNc.flush();
+
+    assert.equal(createCount, 1, 'the bucket is opened once for the burst');
+    const os = await new Objm(spyNc).open(bucket);
+    assert.equal((await os.list()).length, burst, 'every object landed');
+  } finally {
+    await removeFlow(flowId);
+    comms.close();
+    creates.unsubscribe();
+    await counting;
+    try {
+      const os = await new Objm(spyNc).open(bucket);
+      await os.destroy();
+    } catch {
+      // The bucket may not exist if setup failed.
+    }
+    await closeNats(spyNc);
+  }
 });

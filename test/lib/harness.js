@@ -220,6 +220,45 @@ function connectComms() {
   };
 }
 
+// connectComms().waitForDebug() resolves one waiter per call and only
+// registers the next one after the previous resolves - fine for events
+// that arrive one at a time, but two debug broadcasts that land in the same
+// /comms websocket frame (e.g. two already-buffered KV history entries
+// replayed back-to-back with ~0ms apart) get processed in one synchronous
+// loop: the first message consumes the only waiter, and the second message
+// finds none registered yet and is silently dropped. Collecting a known
+// count of rapid-fire debug messages needs its own listener instead of N
+// sequential waitForDebug() calls.
+function collectDebugMessages(nodeId, count, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(`${NODE_RED_URL.replace(/^http/, 'ws')}/comms`);
+    const collected = [];
+    const timer = setTimeout(() => {
+      ws.close();
+      reject(
+        new Error(
+          `Timed out after ${timeoutMs}ms waiting for ${count} debug messages from "${nodeId}" (got ${collected.length})`
+        )
+      );
+    }, timeoutMs);
+    ws.onmessage = ev => {
+      for (const { topic, data } of JSON.parse(ev.data)) {
+        if (topic !== 'debug' || data.id !== nodeId) continue;
+        collected.push(JSON.parse(data.msg));
+        if (collected.length >= count) {
+          clearTimeout(timer);
+          ws.close();
+          resolve(collected);
+        }
+      }
+    };
+    ws.onerror = err => {
+      clearTimeout(timer);
+      reject(err);
+    };
+  });
+}
+
 // --- Reusable node-config fragments --------------------------------------
 
 // Standard nats-suite-server config, shared by every test file that needs one
@@ -372,6 +411,7 @@ module.exports = {
   sweepHarnessFlows,
   triggerInject,
   connectComms,
+  collectDebugMessages,
   connectDirectNats,
   publishDirect,
   subscribeOnce,
