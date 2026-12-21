@@ -396,11 +396,13 @@ test('reconnect + status: connect, disconnect, recover across every node type', 
     await t.test(
       '2. broker comes up -> the already-deployed flow shows green',
       async () => {
-        await startNats();
-
+        // Registered before startNats(), like the cycles below: it waits for
+        // the HTTP monitor, and a node retrying every second can connect and
+        // report green before that wait returns.
         const waiters = nodeTypes.map(({ id }) =>
           comms.waitForStatus(id, d => d.fill === 'green', 45000)
         );
+        await startNats();
         const results = await Promise.all(waiters);
 
         results.forEach((d, i) => {
