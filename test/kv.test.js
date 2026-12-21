@@ -7,8 +7,8 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { Kvm } = require('@nats-io/kv');
+const { jetstreamManager } = require('@nats-io/jetstream');
 const {
-  NODE_RED_URL,
   NATS_CONTAINER_URL,
   ensureStackUp,
   deployFlow,
@@ -16,46 +16,8 @@ const {
   connectComms,
   connectDirectNats,
   triggerInject,
+  collectDebugMessages,
 } = require('./lib/harness');
-
-// connectComms().waitForDebug() resolves one waiter per call and only
-// registers the next one after the previous resolves - fine for events
-// that arrive one at a time, but two debug broadcasts that land in the same
-// /comms websocket frame (e.g. two already-buffered KV history entries
-// replayed back-to-back with ~0ms apart) get processed in one synchronous
-// loop: the first message consumes the only waiter, and the second message
-// finds none registered yet and is silently dropped. Collecting a known
-// count of rapid-fire debug messages needs its own listener instead of N
-// sequential waitForDebug() calls.
-function collectDebugMessages(nodeId, count, timeoutMs) {
-  return new Promise((resolve, reject) => {
-    const ws = new WebSocket(`${NODE_RED_URL.replace(/^http/, 'ws')}/comms`);
-    const collected = [];
-    const timer = setTimeout(() => {
-      ws.close();
-      reject(
-        new Error(
-          `Timed out after ${timeoutMs}ms waiting for ${count} debug messages from "${nodeId}" (got ${collected.length})`
-        )
-      );
-    }, timeoutMs);
-    ws.onmessage = ev => {
-      for (const { topic, data } of JSON.parse(ev.data)) {
-        if (topic !== 'debug' || data.id !== nodeId) continue;
-        collected.push(JSON.parse(data.msg));
-        if (collected.length >= count) {
-          clearTimeout(timer);
-          ws.close();
-          resolve(collected);
-        }
-      }
-    };
-    ws.onerror = err => {
-      clearTimeout(timer);
-      reject(err);
-    };
-  });
-}
 
 async function ignoreFailure(promise) {
   try {
@@ -1132,6 +1094,325 @@ test('kv put: a burst of messages before the bucket is open opens it once', asyn
     creates.unsubscribe();
     await counting;
     await ignoreFailure(spyNc.close());
+    await destroyBucket(bucket);
+  }
+});
+
+// --- Exact contracts of the ported fixes ------------------------------------
+
+const kvGetNode = (id, srv, bucket, overrides = {}) => ({
+  id,
+  type: 'nats-suite-kv-get',
+  z: 'FLOW',
+  server: srv,
+  bucket,
+  history: 10,
+  maxAge: 0,
+  maxBytes: 0,
+  maxValueSize: 0,
+  compression: false,
+  replicas: 1,
+  storage: 'memory',
+  mode: 'get',
+  keyFrom: 'msg',
+  key: '',
+  includeHistory: false,
+  historyLimit: 1,
+  ignoreDeletes: true,
+  parseJSON: false,
+  debug: false,
+  wires: [[]],
+  ...overrides,
+});
+
+const kvPutNode = (id, srv, bucket, overrides = {}) => ({
+  id,
+  type: 'nats-suite-kv-put',
+  z: 'FLOW',
+  server: srv,
+  bucket,
+  history: 10,
+  maxAge: 0,
+  maxBytes: 0,
+  maxValueSize: 0,
+  compression: false,
+  replicas: 1,
+  storage: 'memory',
+  operation: 'put',
+  keyFrom: 'msg',
+  valueFrom: 'payload',
+  stringifyJSON: false,
+  debug: false,
+  wires: [[]],
+  ...overrides,
+});
+
+const debugTo = id => ({
+  id,
+  type: 'debug',
+  z: 'FLOW',
+  active: true,
+  tosidebar: true,
+  console: false,
+  complete: 'true',
+  wires: [],
+});
+
+const injectTo = (id, targets, props = [{ p: 'payload' }]) => ({
+  id,
+  type: 'inject',
+  z: 'FLOW',
+  props,
+  repeat: '',
+  once: false,
+  payload: '',
+  payloadType: 'str',
+  wires: [targets],
+});
+
+test('kv get History Limit: 1 returns the current revision only; a limit above the count returns every revision oldest first, delete markers included', async t => {
+  const skipReason = await ensureStackUp();
+  if (skipReason) {
+    t.skip(skipReason);
+    return;
+  }
+
+  const bucket = `test_kv_hist_exact_${Date.now().toString(36)}`;
+  const key = 'exact';
+
+  const seedNc = await connectDirectNats();
+  const seedKv = await new Kvm(seedNc).create(bucket, {
+    storage: 'memory',
+    history: 10,
+  });
+  await seedKv.put(key, 'v1');
+  await seedKv.put(key, 'v2');
+  await seedKv.delete(key);
+  await seedKv.put(key, 'v3');
+  await ignoreFailure(seedNc.close());
+
+  const nodes = [
+    serverNode('kvhx-srv'),
+    kvGetNode('kvhx-one', 'kvhx-srv', bucket, {
+      keyFrom: 'config',
+      key,
+      includeHistory: true,
+      historyLimit: 1,
+      wires: [['kvhx-one-dbg']],
+    }),
+    debugTo('kvhx-one-dbg'),
+    kvGetNode('kvhx-all', 'kvhx-srv', bucket, {
+      keyFrom: 'config',
+      key,
+      includeHistory: true,
+      historyLimit: 10,
+      wires: [['kvhx-all-dbg']],
+    }),
+    debugTo('kvhx-all-dbg'),
+    injectTo('kvhx-inj', ['kvhx-one', 'kvhx-all']),
+  ];
+
+  const comms = connectComms();
+  let flowId;
+  try {
+    await comms.ready;
+    const srvConnected = comms.waitForStatus(
+      'kvhx-srv',
+      d => d.fill === 'green',
+      20000
+    );
+    flowId = await deployFlow(nodes);
+    await srvConnected;
+
+    const one = comms.waitForDebug('kvhx-one-dbg', 10000);
+    const all = comms.waitForDebug('kvhx-all-dbg', 10000);
+    await triggerInject('kvhx-inj');
+    const oneMsg = await one;
+    const allMsg = await all;
+
+    assert.equal(oneMsg.payload, 'v3');
+    assert.equal(oneMsg._history.length, 1);
+    assert.equal(oneMsg._history[0].value, 'v3');
+    assert.equal(oneMsg._history[0].revision, oneMsg.revision);
+
+    assert.deepEqual(
+      allMsg._history.map(h => [h.operation, h.value]),
+      [
+        ['PUT', 'v1'],
+        ['PUT', 'v2'],
+        ['DEL', ''],
+        ['PUT', 'v3'],
+      ]
+    );
+    const revisions = allMsg._history.map(h => h.revision);
+    assert.deepEqual(
+      revisions,
+      [...revisions].sort((a, b) => a - b),
+      'revisions run oldest to newest'
+    );
+    assert.equal(revisions.at(-1), allMsg.revision);
+    for (const h of allMsg._history) {
+      assert.ok(!Number.isNaN(Date.parse(h.created)), 'created is a date');
+    }
+  } finally {
+    if (flowId) await ignoreFailure(deleteFlow(flowId));
+    comms.close();
+    await destroyBucket(bucket);
+  }
+});
+
+test('kv get: a burst of messages before the bucket is open opens it once', async t => {
+  const skipReason = await ensureStackUp();
+  if (skipReason) {
+    t.skip(skipReason);
+    return;
+  }
+
+  const bucket = `test_kv_get_burst_${Date.now().toString(36)}`;
+  const burst = 20;
+
+  const nodes = [
+    serverNode('kvgb-srv'),
+    {
+      id: 'kvgb-fn',
+      type: 'function',
+      z: 'FLOW',
+      name: '',
+      func: `for (let i = 0; i < ${burst}; i++) node.send({ key: 'missing' + i });\nreturn null;`,
+      outputs: 1,
+      noerr: 0,
+      initialize: '',
+      finalize: '',
+      libs: [],
+      wires: [['kvgb-get']],
+    },
+    kvGetNode('kvgb-get', 'kvgb-srv', bucket, { wires: [['kvgb-dbg']] }),
+    debugTo('kvgb-dbg'),
+    injectTo('kvgb-inj', ['kvgb-fn']),
+  ];
+
+  const spyNc = await connectDirectNats();
+  const creates = spyNc.subscribe(`$JS.API.STREAM.CREATE.KV_${bucket}`);
+  let createCount = 0;
+  const counting = (async () => {
+    for await (const m of creates) {
+      void m;
+      createCount++;
+    }
+  })();
+  await spyNc.flush();
+
+  const comms = connectComms();
+  let flowId;
+  try {
+    await comms.ready;
+    const srvConnected = comms.waitForStatus(
+      'kvgb-srv',
+      d => d.fill === 'green',
+      20000
+    );
+    const gets = collectDebugMessages('kvgb-dbg', burst, 20000);
+    flowId = await deployFlow(nodes);
+    await srvConnected;
+
+    await triggerInject('kvgb-inj');
+    const msgs = await gets;
+    await spyNc.flush();
+
+    assert.equal(createCount, 1, 'the bucket is opened once for the burst');
+    assert.deepEqual(
+      msgs.map(m => m.key).sort(),
+      Array.from({ length: burst }, (_, i) => `missing${i}`).sort()
+    );
+    assert.ok(
+      msgs.every(m => m.payload === null),
+      'every missing key answers null'
+    );
+  } finally {
+    if (flowId) await ignoreFailure(deleteFlow(flowId));
+    comms.close();
+    creates.unsubscribe();
+    await counting;
+    await ignoreFailure(spyNc.close());
+    await destroyBucket(bucket);
+  }
+});
+
+test('kv put: a failed bucket open is not cached, the next message opens again', async t => {
+  const skipReason = await ensureStackUp();
+  if (skipReason) {
+    t.skip(skipReason);
+    return;
+  }
+
+  const bucket = `test_kv_retry_${Date.now().toString(36)}`;
+  const blocker = `BLOCK_${bucket}`;
+
+  // A stream that already owns the bucket's subjects makes the open fail
+  // with "subjects overlap", until it is deleted.
+  const directNc = await connectDirectNats();
+  const jsm = await jetstreamManager(directNc);
+  await jsm.streams.add({
+    name: blocker,
+    subjects: [`$KV.${bucket}.>`],
+    storage: 'memory',
+  });
+
+  const nodes = [
+    serverNode('kvr-srv'),
+    kvPutNode('kvr-put', 'kvr-srv', bucket, { wires: [['kvr-dbg']] }),
+    debugTo('kvr-dbg'),
+    {
+      id: 'kvr-catch',
+      type: 'catch',
+      z: 'FLOW',
+      scope: ['kvr-put'],
+      uncaught: false,
+      wires: [['kvr-caught']],
+    },
+    debugTo('kvr-caught'),
+    injectTo(
+      'kvr-inj',
+      ['kvr-put'],
+      [
+        { p: 'key', v: 'k', vt: 'str' },
+        { p: 'payload', v: 'value', vt: 'str' },
+      ]
+    ),
+  ];
+
+  const comms = connectComms();
+  let flowId;
+  try {
+    await comms.ready;
+    const srvConnected = comms.waitForStatus(
+      'kvr-srv',
+      d => d.fill === 'green',
+      20000
+    );
+    flowId = await deployFlow(nodes);
+    await srvConnected;
+
+    const caught = comms.waitForDebug('kvr-caught', 10000);
+    await triggerInject('kvr-inj');
+    const caughtMsg = await caught;
+    assert.match(caughtMsg.error.message, /subjects overlap/);
+
+    await jsm.streams.delete(blocker);
+
+    const put = comms.waitForDebug('kvr-dbg', 10000);
+    await triggerInject('kvr-inj');
+    const putMsg = await put;
+    assert.equal(putMsg.operation, 'PUT');
+    assert.equal(putMsg.key, 'k');
+
+    const kv = await new Kvm(directNc).open(bucket);
+    assert.equal((await kv.get('k')).string(), 'value');
+  } finally {
+    if (flowId) await ignoreFailure(deleteFlow(flowId));
+    comms.close();
+    await ignoreFailure(jsm.streams.delete(blocker));
+    await ignoreFailure(directNc.close());
     await destroyBucket(bucket);
   }
 });

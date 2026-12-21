@@ -25,6 +25,9 @@ this release.
 - **KV Get / KV Put / Object Get / Object Put:** a burst of messages before the bucket was open
   opened and created the bucket once per message. It is now opened once; a failed open is retried
   by the next message.
+- **Stream Publisher:** a flow saved with 0.2.x, which has no "Schedule Type" field, logged
+  "Schedule Type is set but Delivery Target Subject is empty" on every message. A missing field
+  now means no schedule. Found by the new use-case tests.
 
 #### Changes that need attention
 
@@ -35,7 +38,8 @@ this release.
 - **Object Get / Object Put:** a flow that read the internal `msg.info.info.size` reads
   `msg.info.size` now.
 - **Publish / Stream Publisher / Object Put:** a receiver that split a comma-joined header value
-  sent from an array now gets one header value per array item.
+  sent from an array now gets one header value per array item. An empty array sends no header;
+  before, it sent the header with an empty value.
 
 ### 0.3.0 – `@nats-io` v3 client, native reconnect, real-stack tests, Object Store and Service nodes
 

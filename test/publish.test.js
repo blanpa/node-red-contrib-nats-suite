@@ -767,6 +767,140 @@ test('publish: enableHeaders sends configured + dynamic msg.headers as real NATS
   }
 });
 
+test('publish: msg.headers win over static headers of the same name; numbers are sent as text; an empty array sends no header', async t => {
+  if (!(await checkStack(t))) return;
+
+  const id = uid('hdrmerge-');
+  const subject = `test.publish.headers.merge.${id}`;
+  const srv = `${id}srv`;
+  const pub = `${id}pub`;
+  const inj = `${id}inj`;
+
+  const nodes = [
+    serverNode(srv),
+    publishNode(pub, {
+      server: srv,
+      dataformat: 'string',
+      datapointid: subject,
+      enableHeaders: true,
+      headers: JSON.stringify({ 'X-Source': 'config', 'X-Override': 'static' }),
+    }),
+    injectNode(inj, pub, [
+      { p: 'payload', v: 'merge', vt: 'str' },
+      {
+        p: 'headers',
+        v: '{"X-Override":"dynamic","X-Count":42,"X-Flag":true,"X-Empty":[]}',
+        vt: 'json',
+      },
+    ]),
+  ];
+
+  const comms = connectComms();
+  const directNc = await connectDirectNats();
+  let flowId;
+  try {
+    await comms.ready;
+    const connected = comms.waitForStatus(pub, d => d.fill === 'green', 15000);
+    flowId = await deployFlow(nodes);
+    await connected;
+
+    const received = subscribeOnceMsg(directNc, subject, 8000);
+    await directNc.flush();
+    await triggerInject(inj);
+    const msg = await received;
+
+    // A Map compares by name and value, in any order.
+    assert.deepEqual(
+      new Map(msg.headers),
+      new Map([
+        ['X-Count', ['42']],
+        ['X-Flag', ['true']],
+        ['X-Override', ['dynamic']],
+        ['X-Source', ['config']],
+      ]),
+      'exactly these headers, each with exactly these values'
+    );
+  } finally {
+    if (flowId) await deleteFlow(flowId).catch(() => {});
+    comms.close();
+    await directNc.close().catch(() => {});
+  }
+});
+
+test('publish: an invalid header name or a CR/LF header value reaches Catch and nothing is published', async t => {
+  if (!(await checkStack(t))) return;
+
+  const id = uid('hdrbad-');
+  const subject = `test.publish.headers.bad.${id}`;
+  const srv = `${id}srv`;
+  const pub = `${id}pub`;
+  const injName = `${id}injname`;
+  const injCrlf = `${id}injcrlf`;
+  const injGood = `${id}injgood`;
+  const cat = `${id}cat`;
+  const dbg = `${id}dbg`;
+
+  const nodes = [
+    serverNode(srv),
+    publishNode(pub, {
+      server: srv,
+      dataformat: 'string',
+      datapointid: subject,
+      enableHeaders: true,
+    }),
+    injectNode(injName, pub, [
+      { p: 'payload', v: 'bad-name', vt: 'str' },
+      { p: 'headers', v: '{"bad name":"v"}', vt: 'json' },
+    ]),
+    injectNode(injCrlf, pub, [
+      { p: 'payload', v: 'bad-value', vt: 'str' },
+      { p: 'headers', v: '{"X-Safe":"a\\r\\nX-Injected: yes"}', vt: 'json' },
+    ]),
+    injectNode(injGood, pub, [{ p: 'payload', v: 'good', vt: 'str' }]),
+    catchNode(cat, [pub], dbg),
+    debugNode(dbg),
+  ];
+
+  const comms = connectComms();
+  const directNc = await connectDirectNats();
+  let flowId;
+  try {
+    await comms.ready;
+    const connected = comms.waitForStatus(pub, d => d.fill === 'green', 15000);
+    flowId = await deployFlow(nodes);
+    await connected;
+
+    const sub = directNc.subscribe(subject);
+    await directNc.flush();
+
+    const nameCaught = comms.waitForDebug(dbg, 8000);
+    await triggerInject(injName);
+    const nameMsg = await nameCaught;
+    assert.match(
+      nameMsg.error.message,
+      /not a valid character in a header name/
+    );
+    assert.equal(nameMsg.payload, 'bad-name', 'Catch gets the original msg');
+
+    const crlfCaught = comms.waitForDebug(dbg, 8000);
+    await triggerInject(injCrlf);
+    const crlfMsg = await crlfCaught;
+    assert.match(crlfMsg.error.message, /cannot contain \\r or \\n/);
+
+    // Messages on one connection arrive in order: if either bad message had
+    // been published, it would arrive before this one.
+    await triggerInject(injGood);
+    const [first] = await collectMessages(sub, 1, 8000);
+    assert.equal(Buffer.from(first.data).toString('utf8'), 'good');
+    assert.equal(first.headers, undefined, 'the good message has no headers');
+    sub.unsubscribe();
+  } finally {
+    if (flowId) await deleteFlow(flowId).catch(() => {});
+    comms.close();
+    await directNc.close().catch(() => {});
+  }
+});
+
 // --- 5. Node-RED contracts ---------------------------------------------------
 
 test('publish: a wired Catch node receives node.error(err, msg) with the original msg intact on failure', async t => {

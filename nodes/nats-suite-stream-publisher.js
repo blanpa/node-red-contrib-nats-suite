@@ -953,7 +953,9 @@ module.exports = function (RED) {
         if (msgHeaders) publishOptions.headers = msgHeaders;
         if (msg._msgID !== undefined) publishOptions.msgID = msg._msgID;
         if (publishOptions.schedule === undefined) {
-          if (config.scheduleType !== 'none' && !config.scheduleTarget) {
+          // Flows saved before 0.3.0 have no scheduleType: that means none.
+          const scheduleType = config.scheduleType || 'none';
+          if (scheduleType !== 'none' && !config.scheduleTarget) {
             node.warn(
               'Schedule Type is set but Delivery Target Subject is empty - publishing immediately without a schedule'
             );

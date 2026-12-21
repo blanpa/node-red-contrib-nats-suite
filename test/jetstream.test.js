@@ -31,6 +31,7 @@ const {
   jetstreamManager,
 } = require('@nats-io/jetstream');
 const {
+  NODE_RED_URL,
   ensureStackUp,
   deployFlow,
   deleteFlow,
@@ -2082,6 +2083,186 @@ test('stream-publisher: creating a missing stream uses the configured Discard po
     const info = await jsm.streams.info(streamName);
     assert.equal(info.config.discard, 'new');
   } finally {
+    if (flowId) await ignoreFailure(deleteFlow(flowId));
+    comms.close();
+    await deleteStream(directNc, streamName);
+    await ignoreFailure(directNc.close());
+  }
+});
+
+test('stream-publisher: a flow without a Discard setting still creates the stream with discard "old"', async t => {
+  if (!(await checkStack(t))) return;
+
+  const id = uid('discard-default-');
+  const streamName = `STREAM_${id}`;
+  const subject = `test.jetstream.discarddefault.${id}`;
+  const srv = `${id}srv`;
+  const spub = `${id}spub`;
+  const dbg = `${id}dbg`;
+
+  const publisher = streamPublisherNode(spub, srv, streamName, subject, dbg);
+  delete publisher.discard;
+
+  const comms = connectComms();
+  const directNc = await connectDirectNats();
+  let flowId;
+  try {
+    await comms.ready;
+    const created = comms.waitForStatus(
+      spub,
+      d => d.text === `stream ${streamName} created`,
+      15000
+    );
+    flowId = await deployFlow([serverNode(srv), publisher, debugNode(dbg)]);
+    await created;
+
+    const jsm = await jetstreamManager(directNc);
+    assert.equal((await jsm.streams.info(streamName)).config.discard, 'old');
+  } finally {
+    if (flowId) await ignoreFailure(deleteFlow(flowId));
+    comms.close();
+    await deleteStream(directNc, streamName);
+    await ignoreFailure(directNc.close());
+  }
+});
+
+test('stream-publisher -> stream-consumer: headers arrive exactly, several values as an array and "__proto__" as a key', async t => {
+  if (!(await checkStack(t))) return;
+
+  const id = uid('js-hdr-');
+  const streamName = `STREAM_${id}`;
+  const subject = `test.jetstream.headers.${id}`;
+  const srv = `${id}srv`;
+  const spub = `${id}spub`;
+  const pubDbg = `${id}pubdbg`;
+  const scon = `${id}scon`;
+  const conDbg = `${id}condbg`;
+  const inj = `${id}inj`;
+  const conInj = `${id}coninj`;
+
+  const nodes = [
+    serverNode(srv),
+    streamPublisherNode(spub, srv, streamName, subject, pubDbg),
+    debugNode(pubDbg),
+    streamConsumerNode(scon, srv, streamName, `C_${id}`, subject, conDbg),
+    debugNode(conDbg),
+    // The consumer is pull-based: one fetch per input message.
+    injectNode(conInj, scon, [{ p: 'payload' }]),
+    injectNode(inj, spub, [
+      { p: 'payload', v: 'with-headers', vt: 'str' },
+      {
+        p: 'headers',
+        v: '{"X-Multi":["a","b"],"__proto__":"p","X-Num":7}',
+        vt: 'json',
+      },
+    ]),
+  ];
+
+  const comms = connectComms();
+  const directNc = await connectDirectNats();
+  let flowId;
+  try {
+    // The consumer needs the stream to exist when it starts.
+    const jsm = await jetstreamManager(directNc);
+    await jsm.streams.add({ name: streamName, subjects: [subject] });
+
+    await comms.ready;
+    const conReady = comms.waitForStatus(scon, d => d.fill === 'green', 15000);
+    flowId = await deployFlow(nodes);
+    await conReady;
+
+    const published = comms.waitForDebug(pubDbg, 10000);
+    await triggerInject(inj);
+    await published;
+
+    const consumed = comms.waitForDebug(conDbg, 10000);
+    await triggerInject(conInj);
+    const msg = await consumed;
+
+    assert.equal(msg.payload, 'with-headers');
+    const own = Object.fromEntries(
+      Object.entries(msg.headers).filter(([k]) => !k.startsWith('Nats-'))
+    );
+    assert.deepEqual(
+      own,
+      Object.fromEntries([
+        ['X-Multi', ['a', 'b']],
+        ['__proto__', 'p'],
+        ['X-Num', '7'],
+      ])
+    );
+  } finally {
+    if (flowId) await ignoreFailure(deleteFlow(flowId));
+    comms.close();
+    await deleteStream(directNc, streamName);
+    await ignoreFailure(directNc.close());
+  }
+});
+
+test('stream-publisher: a flow saved before the schedule fields existed publishes without a schedule warning', async t => {
+  if (!(await checkStack(t))) return;
+
+  const id = uid('noschedule-');
+  const streamName = `STREAM_${id}`;
+  const subject = `test.jetstream.noschedule.${id}`;
+  const srv = `${id}srv`;
+  const spub = `${id}spub`;
+  const dbg = `${id}dbg`;
+  const inj = `${id}inj`;
+
+  // A 0.2.x flow: no scheduleType / scheduleTarget at all.
+  const publisher = streamPublisherNode(spub, srv, streamName, subject, dbg);
+  delete publisher.scheduleType;
+  delete publisher.scheduleTarget;
+
+  // One socket for both nodes' sidebar messages, so they arrive in the order
+  // Node-RED sent them: a warning is sent before the publish it is about.
+  const ws = new WebSocket(`${NODE_RED_URL.replace(/^http/, 'ws')}/comms`);
+  await new Promise((resolve, reject) => {
+    ws.onopen = resolve;
+    ws.onerror = () => reject(new Error('comms websocket error'));
+  });
+  const fromPublisher = [];
+  let published = 0;
+  ws.onmessage = ev => {
+    for (const { topic, data } of JSON.parse(ev.data)) {
+      if (topic !== 'debug') continue;
+      if (data.id === spub) fromPublisher.push(data.msg);
+      if (data.id === dbg) published++;
+    }
+  };
+
+  const comms = connectComms();
+  const directNc = await connectDirectNats();
+  let flowId;
+  try {
+    await comms.ready;
+    const created = comms.waitForStatus(
+      spub,
+      d => d.text === `stream ${streamName} created`,
+      15000
+    );
+    flowId = await deployFlow([
+      serverNode(srv),
+      publisher,
+      debugNode(dbg),
+      injectNode(inj, spub, [{ p: 'payload', v: 'plain', vt: 'str' }]),
+    ]);
+    await created;
+
+    for (const n of [1, 2]) {
+      const done = comms.waitForDebug(dbg, 10000);
+      await triggerInject(inj);
+      await done;
+      const deadline = Date.now() + 5000;
+      while (published < n && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+    }
+    assert.equal(published, 2);
+    assert.deepEqual(fromPublisher, [], 'no warning from the publisher');
+  } finally {
+    ws.close();
     if (flowId) await ignoreFailure(deleteFlow(flowId));
     comms.close();
     await deleteStream(directNc, streamName);

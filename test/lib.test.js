@@ -307,6 +307,55 @@ test('toNats: own keys only, array values as several values, nothing to send -> 
   assert.equal(toNats('not an object'), undefined);
 });
 
+test('toNats: empty arrays send nothing; other keys are kept', () => {
+  assert.equal(toNats({ 'X-Empty': [] }), undefined);
+  const h = toNats({ 'X-Empty': [], 'X-Kept': 'v' });
+  assert.deepEqual([...h], [['X-Kept', ['v']]]);
+});
+
+test('toNats: invalid header names and CR/LF in values throw instead of being sent', () => {
+  assert.throws(() => toNats({ 'bad name': 'v' }), /not a valid character/);
+  assert.throws(() => toNats({ 'a:b': 'v' }), /not a valid character/);
+  assert.throws(
+    () => toNats({ 'X-Safe': 'a\r\nX-Injected: yes' }),
+    /cannot contain \\r or \\n/
+  );
+});
+
+test('objectInfo: exactly the documented fields, never the client internals', () => {
+  const info = objectInfo({
+    name: 'a.txt',
+    bucket: 'b',
+    nuid: 'N',
+    size: 5,
+    chunks: 1,
+    digest: 'SHA-256=x',
+    mtime: '2026-01-01T00:00:00Z',
+    revision: 7,
+    options: { max_chunk_size: 131072 },
+    metadata: { k: 'v' },
+    headers: { 'content-type': ['text/plain'] },
+    info: { leaked: true },
+    hdrs: { leaked: true },
+  });
+  assert.deepEqual(info, {
+    name: 'a.txt',
+    description: undefined,
+    bucket: 'b',
+    nuid: 'N',
+    size: 5,
+    chunks: 1,
+    digest: 'SHA-256=x',
+    mtime: '2026-01-01T00:00:00Z',
+    deleted: false,
+    revision: 7,
+    options: { max_chunk_size: 131072 },
+    metadata: { k: 'v' },
+    headers: { 'content-type': 'text/plain' },
+  });
+  assert.equal(objectInfo({ name: 'gone', deleted: true }).deleted, true);
+});
+
 test('objectInfo: reads getter-backed ObjectInfo fields that a spread would miss', () => {
   const h = natsHeaders();
   h.set('content-type', 'text/plain');
