@@ -1,12 +1,12 @@
 ## Changelog
 
-### Unreleased – bug fixes ported from the fork's 2.0.0
+### 0.4.0 – bug fixes ported from the fork's 2.0.0, chained nodes, exact and use-case tests
 
 These fixes follow bugs that Paul Deng found and fixed in
 [pauldeng/node-red-contrib-nats-suite](https://github.com/pauldeng/node-red-contrib-nats-suite)
 2.0.0. Thanks to @pauldeng. Each one was reproduced here first with a test against the real stack.
 The rest of the fork's 2.0.0 (Node.js 24, Node-RED 5, removed nodes and options) is not part of
-this release.
+this release. Minimum versions stay at Node.js 18, Node-RED 3 and nats-server 2.10.
 
 #### Bug fixes
 
