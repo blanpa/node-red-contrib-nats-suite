@@ -8,6 +8,7 @@ const {
   jetstreamManager,
 } = require('@nats-io/jetstream');
 const { resolveServer } = require('../lib/connect');
+const { requestedOperation } = require('../lib/operation');
 const { attachStatus } = require('../lib/status');
 const { toPayload } = require('../lib/payload');
 const { toNats } = require('../lib/headers');
@@ -298,7 +299,8 @@ module.exports = function (RED) {
       try {
         await ensureJetStream();
 
-        const operation = msg.operation || config.operation || 'publish';
+        const operation =
+          requestedOperation(msg) || config.operation || 'publish';
         const streamName = msg.stream || config.streamName || '';
 
         if (!streamName && operation !== 'list') {
@@ -913,7 +915,8 @@ module.exports = function (RED) {
     node.on('input', async function (msg, send, done) {
       try {
         // Check if this is a stream management operation
-        const operation = msg.operation || config.operation || 'publish';
+        const operation =
+          requestedOperation(msg) || config.operation || 'publish';
 
         if (operation !== 'publish') {
           done(await performStreamOperation(msg, send));

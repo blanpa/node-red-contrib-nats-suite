@@ -28,6 +28,12 @@ this release.
 - **Stream Publisher:** a flow saved with 0.2.x, which has no "Schedule Type" field, logged
   "Schedule Type is set but Delivery Target Subject is empty" on every message. A missing field
   now means no schedule. Found by the new use-case tests.
+- **Chained nodes:** KV and Object nodes write what they did into `msg.operation` in upper case
+  (`GET`, `PUT`, `DEL`, …), and the next node read that label as its own operation. KV Put after
+  KV Get failed with "Unknown operation: GET", KV Get or Stream Publisher after KV Put with
+  "Unknown operation: PUT", and Object Get after Object Put ran `get` instead of its configured
+  operation. Upper-case values are no longer read as an operation, in every node that takes
+  `msg.operation`.
 
 #### Changes that need attention
 
@@ -40,6 +46,10 @@ this release.
 - **Publish / Stream Publisher / Object Put:** a receiver that split a comma-joined header value
   sent from an array now gets one header value per array item. An empty array sends no header;
   before, it sent the header with an empty value.
+- **All nodes that take `msg.operation`:** an upper-case value such as `GET` now runs the node's
+  configured operation. Before, the node rejected it as an unknown operation, except Object Get
+  and Object Put, which ran `get` / `put`. Operations are requested in lower case, as the help
+  shows.
 
 ### 0.3.0 – `@nats-io` v3 client, native reconnect, real-stack tests, Object Store and Service nodes
 

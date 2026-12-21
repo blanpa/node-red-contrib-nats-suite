@@ -4,6 +4,7 @@ require('../lib/webcrypto'); // Node 18: global Web Crypto for @nats-io/obj
 const { Objm } = require('@nats-io/obj');
 const { nanos } = require('@nats-io/nats-core');
 const { resolveServer } = require('../lib/connect');
+const { requestedOperation } = require('../lib/operation');
 const { attachStatus } = require('../lib/status');
 const { fromNats, objectInfo } = require('../lib/headers');
 const { once } = require('../lib/once');
@@ -191,7 +192,7 @@ module.exports = function (RED) {
       let operation = 'get';
       try {
         // Check if this is a list or watch operation
-        operation = msg.operation || config.operation || 'get';
+        operation = requestedOperation(msg) || config.operation || 'get';
 
         if (operation === 'watch') {
           if (!isWatching) await startWatch();

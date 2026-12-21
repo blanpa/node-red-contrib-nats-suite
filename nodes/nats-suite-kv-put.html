@@ -222,7 +222,7 @@
   - `bucket-delete` - delete a bucket
   - `bucket-list` - list all buckets
 
-  The operation can be overridden dynamically by setting `msg.operation` to any of the values above.
+  The operation can be overridden dynamically by setting `msg.operation` to any of the values above. Upper-case values such as `GET` or `PUT`, which the KV and Object nodes write into `msg.operation` to report what they did, are not read as an operation, so these nodes can be chained.
 
   ### Marker TTL
 

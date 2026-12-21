@@ -666,12 +666,13 @@ test('server: an unreadable TLS client certificate or key is named in the error,
   }
 });
 
-test('server: TLS file paths are ignored while TLS is off, and readable TLS files connect', async t => {
+test('server: TLS file paths are ignored while TLS is off; with verification on, the configured CA decides whether the server is trusted', async t => {
   if (!(await checkStack(t))) return;
 
   const id = uid('tlsok-');
   const off = `${id}off`;
   const on = `${id}on`;
+  const wrong = `${id}wrong`;
   const bucket = uid('contracts_tlsok');
 
   const kvPut = (p, srv) => ({
@@ -702,19 +703,29 @@ test('server: TLS file paths are ignored while TLS is off, and readable TLS file
     kvPut(off, `${off}srv`),
     debugNode(`${off}dbg`),
     injectNode(`${off}inj`, `${off}put`, [{ p: 'payload', v: 'x', vt: 'str' }]),
-    // The dev stack's CA, certificate and key (mounted at /data/certs). Their
-    // validity is not what is tested here, so verification is off; reading
-    // all three and completing the TLS handshake is.
+    // The dev stack's CA, certificate and key (config/certs, mounted at
+    // /data/certs; renew with config/certs/generate.sh). The server certificate
+    // is verified against the CA. The server asks for no client certificate,
+    // so cert and key only prove they are read and accepted as a pair.
     serverNode(`${on}srv`, {
       enableTLS: true,
       tlsCaFile: '/data/certs/ca.pem',
       tlsCertFile: '/data/certs/server-cert.pem',
       tlsKeyFile: '/data/certs/server-key.pem',
-      tlsRejectUnauthorized: false,
+      tlsRejectUnauthorized: true,
     }),
     kvPut(on, `${on}srv`),
     debugNode(`${on}dbg`),
     injectNode(`${on}inj`, `${on}put`, [{ p: 'payload', v: 'x', vt: 'str' }]),
+    // The server's own certificate is not the CA that signed it: with
+    // verification on, the server must not be trusted.
+    serverNode(`${wrong}srv`, {
+      enableTLS: true,
+      tlsCaFile: '/data/certs/server-cert.pem',
+      tlsRejectUnauthorized: true,
+    }),
+    kvPut(wrong, `${wrong}srv`),
+    debugNode(`${wrong}dbg`),
   ];
 
   const comms = connectComms();
@@ -724,8 +735,19 @@ test('server: TLS file paths are ignored while TLS is off, and readable TLS file
     const connected = [off, on].map(p =>
       comms.waitForStatus(`${p}srv`, d => d.fill === 'green', 20000)
     );
+    // Whichever comes first: a connection, or the second failed attempt.
+    const untrusted = comms.waitForStatus(
+      `${wrong}srv`,
+      d => d.fill === 'green' || d.text === 'disconnected (2)',
+      20000
+    );
     flowId = await deployFlow(nodes);
     await Promise.all(connected);
+    assert.equal(
+      (await untrusted).text,
+      'disconnected (2)',
+      'a server certificate the CA did not sign is not trusted'
+    );
 
     for (const p of [off, on]) {
       const put = comms.waitForDebug(`${p}dbg`, 10000);

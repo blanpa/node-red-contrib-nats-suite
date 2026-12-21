@@ -13,6 +13,7 @@ const { toPayload, fromMsg } = require('../lib/payload');
 const { parseDuration, parseSize } = require('../lib/duration');
 const { fromNats, toNats, objectInfo } = require('../lib/headers');
 const { once } = require('../lib/once');
+const { requestedOperation } = require('../lib/operation');
 const { headers: natsHeaders } = require('@nats-io/nats-core');
 
 function fakeNode() {
@@ -436,4 +437,18 @@ test('once: reset() forgets the result, and a stale failure cannot clear a newer
   assert.equal(await second, 'store2');
   assert.equal(await get(), 'store2', 'the late failure kept the newer open');
   assert.equal(opens, 2);
+});
+
+// --- lib/operation -------------------------------------------------------------
+
+test('requestedOperation: lower-case requests pass, upper-case result labels and non-strings do not', () => {
+  for (const op of ['get', 'bucket-create', 'get-message', 'Get', 'gte']) {
+    assert.equal(requestedOperation({ operation: op }), op, op);
+  }
+  for (const op of ['GET', 'PUT', 'DEL', 'LIST', 'WATCH', 'BUCKET-LIST']) {
+    assert.equal(requestedOperation({ operation: op }), undefined, op);
+  }
+  for (const op of [undefined, null, '', 42, {}, ['get']]) {
+    assert.equal(requestedOperation({ operation: op }), undefined, String(op));
+  }
 });

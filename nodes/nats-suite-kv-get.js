@@ -2,6 +2,7 @@
 
 const { Kvm } = require('@nats-io/kv');
 const { resolveServer } = require('../lib/connect');
+const { requestedOperation } = require('../lib/operation');
 const { attachStatus } = require('../lib/status');
 const { once } = require('../lib/once');
 
@@ -332,7 +333,7 @@ module.exports = function (RED) {
     node.on('input', async function (msg, send, done) {
       try {
         // Determine operation mode - msg.operation takes precedence
-        const mode = msg.operation || config.mode;
+        const mode = requestedOperation(msg) || config.mode;
 
         if (mode === 'get') {
           // Determine key

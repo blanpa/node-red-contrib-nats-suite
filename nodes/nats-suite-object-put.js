@@ -5,6 +5,7 @@ const { readFile } = require('node:fs/promises');
 const { Objm } = require('@nats-io/obj');
 const { nanos } = require('@nats-io/nats-core');
 const { resolveServer } = require('../lib/connect');
+const { requestedOperation } = require('../lib/operation');
 const { attachStatus } = require('../lib/status');
 const { toNats, objectInfo } = require('../lib/headers');
 const { once } = require('../lib/once');
@@ -65,7 +66,7 @@ module.exports = function (RED) {
         const nc = await node.serverConfig.getConnection();
         const objm = new Objm(nc);
 
-        const operation = msg.operation || config.operation || 'put';
+        const operation = requestedOperation(msg) || config.operation || 'put';
         const bucketName = msg.bucket || node.bucket || '';
 
         if (!bucketName && operation !== 'bucket-list') {
@@ -217,7 +218,7 @@ module.exports = function (RED) {
       let operation = 'put';
       try {
         // Check if this is a bucket management operation
-        operation = msg.operation || config.operation || 'put';
+        operation = requestedOperation(msg) || config.operation || 'put';
 
         if (
           [

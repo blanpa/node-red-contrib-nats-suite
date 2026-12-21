@@ -1,6 +1,7 @@
 'use strict';
 
 const { resolveServer } = require('../lib/connect');
+const { requestedOperation } = require('../lib/operation');
 const { attachStatus } = require('../lib/status');
 
 module.exports = function (RED) {
@@ -37,7 +38,7 @@ module.exports = function (RED) {
           return;
         }
 
-        const op = msg.operation || operation;
+        const op = requestedOperation(msg) || operation;
 
         if (op === 'get-servers') {
           emitCurrentPool(msg);

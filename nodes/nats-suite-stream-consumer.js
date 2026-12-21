@@ -7,6 +7,7 @@ const {
   jetstreamManager,
 } = require('@nats-io/jetstream');
 const { resolveServer } = require('../lib/connect');
+const { requestedOperation } = require('../lib/operation');
 const { attachStatus } = require('../lib/status');
 const { fromNats } = require('../lib/headers');
 const { fromMsg } = require('../lib/payload');
@@ -489,7 +490,8 @@ module.exports = function (RED) {
       try {
         await ensureJetStream();
 
-        const operation = msg.operation || config.operation || 'consume';
+        const operation =
+          requestedOperation(msg) || config.operation || 'consume';
         const streamName = msg.stream || config.streamName || '';
 
         if (!streamName) {
@@ -601,7 +603,8 @@ module.exports = function (RED) {
       try {
         await ensureJetStream();
 
-        const operation = msg.operation || config.operation || 'consume';
+        const operation =
+          requestedOperation(msg) || config.operation || 'consume';
         const streamName = msg.stream || config.streamName || '';
         const consumerName = msg.consumer || config.consumerName || '';
 
@@ -820,7 +823,8 @@ module.exports = function (RED) {
     node.on('input', async function (msg, send, done) {
       try {
         // Check if this is a stream management or consumer management operation
-        const operation = msg.operation || config.operation || 'consume';
+        const operation =
+          requestedOperation(msg) || config.operation || 'consume';
 
         // Stream management operations
         if (operation === 'purge' || operation === 'get-message') {

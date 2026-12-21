@@ -3,6 +3,7 @@
 const { Kvm } = require('@nats-io/kv');
 const { JetStreamApiCodes, JetStreamApiError } = require('@nats-io/jetstream');
 const { resolveServer } = require('../lib/connect');
+const { requestedOperation } = require('../lib/operation');
 const { attachStatus } = require('../lib/status');
 const { once } = require('../lib/once');
 
@@ -69,7 +70,7 @@ module.exports = function (RED) {
         const nc = await node.serverConfig.getConnection();
         const kvm = new Kvm(nc);
 
-        const operation = msg.operation || config.operation || 'put';
+        const operation = requestedOperation(msg) || config.operation || 'put';
         const bucketName = msg.bucket || node.bucket || '';
 
         if (!bucketName && operation !== 'bucket-list') {
@@ -217,7 +218,7 @@ module.exports = function (RED) {
     node.on('input', async function (msg, send, done) {
       try {
         // Check if this is a bucket management operation
-        const operation = msg.operation || config.operation || 'put';
+        const operation = requestedOperation(msg) || config.operation || 'put';
 
         if (
           [

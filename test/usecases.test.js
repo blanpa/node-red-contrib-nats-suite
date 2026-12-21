@@ -593,3 +593,262 @@ test('use case: readings that arrive the moment the flow starts are all stored, 
     await ignoreFailure(spyNc.close());
   }
 });
+
+// --- Chained nodes: the label a node writes into msg.operation ('GET',
+// 'PUT', ...) reaches the next node with the msg. It must not be read there
+// as that node's operation.
+
+test('use case: a visit counter reads, increments, writes and reads back its value through chained KV nodes', async t => {
+  if (!(await checkStack(t))) return;
+
+  const id = uid('uc-counter-');
+  const bucket = `uc_counter_${id.replace(/-/g, '_')}`;
+  const srv = `${id}srv`;
+  const read = `${id}read`;
+  const increment = `${id}inc`;
+  const write = `${id}write`;
+  const readBack = `${id}readback`;
+  const result = `${id}result`;
+
+  const kvConfig = {
+    server: srv,
+    bucket,
+    history: 1,
+    maxAge: 0,
+    maxBytes: 0,
+    maxValueSize: 0,
+    compression: false,
+    replicas: 1,
+    storage: 'memory',
+    debug: false,
+  };
+  const kvGet = (nodeId, wireTo) => ({
+    id: nodeId,
+    type: 'nats-suite-kv-get',
+    z: 'FLOW',
+    ...kvConfig,
+    mode: 'get',
+    keyFrom: 'msg',
+    key: '',
+    includeHistory: false,
+    historyLimit: 1,
+    ignoreDeletes: true,
+    parseJSON: true,
+    wires: [[wireTo]],
+  });
+
+  const nodes = [
+    serverNode(srv),
+    injectNode(`${id}visit`, read, [{ p: 'key', v: 'visits', vt: 'str' }]),
+    kvGet(read, increment),
+    {
+      id: increment,
+      type: 'function',
+      z: 'FLOW',
+      name: '',
+      func: 'msg.payload = (msg.payload || 0) + 1;\nreturn msg;',
+      outputs: 1,
+      noerr: 0,
+      initialize: '',
+      finalize: '',
+      libs: [],
+      wires: [[write]],
+    },
+    {
+      id: write,
+      type: 'nats-suite-kv-put',
+      z: 'FLOW',
+      ...kvConfig,
+      operation: 'put',
+      keyFrom: 'msg',
+      valueFrom: 'payload',
+      stringifyJSON: true,
+      wires: [[readBack]],
+    },
+    kvGet(readBack, result),
+    debugNode(result),
+  ];
+
+  const comms = connectComms();
+  let flowId;
+  try {
+    await comms.ready;
+    const connected = comms.waitForStatus(srv, d => d.fill === 'green', 20000);
+    flowId = await deployFlow(nodes);
+    await connected;
+
+    for (const expected of [1, 2, 3]) {
+      const visit = await step(comms, `${id}visit`, result);
+      assert.equal(visit.payload, expected, `visit ${expected}`);
+      assert.equal(visit.operation, 'GET');
+    }
+  } finally {
+    if (flowId) await ignoreFailure(deleteFlow(flowId));
+    comms.close();
+    const nc = await connectDirectNats();
+    await ignoreFailure(
+      (async () => (await new Kvm(nc).open(bucket)).destroy())()
+    );
+    await ignoreFailure(nc.close());
+  }
+});
+
+test('use case: every setting written to KV is also recorded in an audit stream', async t => {
+  if (!(await checkStack(t))) return;
+
+  const id = uid('uc-audit-');
+  const bucket = `uc_audit_${id.replace(/-/g, '_')}`;
+  const streamName = `UC_AUDIT_${id.replace(/-/g, '_')}`;
+  const subject = `uc.audit.${id}`;
+  const srv = `${id}srv`;
+  const write = `${id}write`;
+  const audit = `${id}audit`;
+  const recorded = `${id}recorded`;
+
+  const nodes = [
+    serverNode(srv),
+    injectNode(`${id}set`, write, [
+      { p: 'key', v: 'pump-1', vt: 'str' },
+      { p: 'payload', v: '{"setpoint":70}', vt: 'json' },
+    ]),
+    {
+      id: write,
+      type: 'nats-suite-kv-put',
+      z: 'FLOW',
+      server: srv,
+      bucket,
+      history: 1,
+      maxAge: 0,
+      maxBytes: 0,
+      maxValueSize: 0,
+      compression: false,
+      replicas: 1,
+      storage: 'memory',
+      operation: 'put',
+      keyFrom: 'msg',
+      valueFrom: 'payload',
+      stringifyJSON: true,
+      debug: false,
+      wires: [[audit]],
+    },
+    {
+      id: audit,
+      type: 'nats-suite-stream-publisher',
+      z: 'FLOW',
+      server: srv,
+      streamName,
+      subjectPattern: subject,
+      defaultSubject: subject,
+      retention: 'limits',
+      maxMessages: -1,
+      maxAge: '24h',
+      maxBytes: -1,
+      duplicateWindow: '2m',
+      storage: 'memory',
+      replicas: 1,
+      operation: 'publish',
+      createOnInit: true,
+      debug: false,
+      wires: [[recorded]],
+    },
+    debugNode(recorded),
+  ];
+
+  const comms = connectComms();
+  const directNc = await connectDirectNats();
+  let flowId;
+  try {
+    await comms.ready;
+    const created = comms.waitForStatus(
+      audit,
+      d => d.text === `stream ${streamName} created`,
+      15000
+    );
+    flowId = await deployFlow(nodes);
+    await created;
+
+    const done = await step(comms, `${id}set`, recorded);
+    assert.equal(done.key, 'pump-1');
+
+    const jsm = await jetstreamManager(directNc);
+    const entry = await jsm.streams.getMessage(streamName, { seq: 1 });
+    assert.deepEqual(entry.json(), { setpoint: 70 });
+  } finally {
+    if (flowId) await ignoreFailure(deleteFlow(flowId));
+    comms.close();
+    await ignoreFailure(
+      (async () =>
+        (await jetstreamManager(directNc)).streams.delete(streamName))()
+    );
+    await ignoreFailure(
+      (async () => (await new Kvm(directNc).open(bucket)).destroy())()
+    );
+    await ignoreFailure(directNc.close());
+  }
+});
+
+test("use case: after an upload, the next node runs its own configured operation (a listing), not the upload's label", async t => {
+  if (!(await checkStack(t))) return;
+
+  const id = uid('uc-uploadlist-');
+  const bucket = `uc_uploadlist_${id.replace(/-/g, '_')}`;
+  const srv = `${id}srv`;
+  const upload = `${id}upload`;
+  const list = `${id}list`;
+  const listed = `${id}listed`;
+  const store = { server: srv, bucket, storage: 'memory', replicas: 1 };
+
+  const nodes = [
+    serverNode(srv),
+    injectNode(`${id}send`, upload, [
+      { p: 'objectName', v: 'a.txt', vt: 'str' },
+      { p: 'payload', v: 'a', vt: 'str' },
+    ]),
+    {
+      id: upload,
+      type: 'nats-suite-object-put',
+      z: 'FLOW',
+      ...store,
+      operation: 'put',
+      nameFrom: 'msg',
+      dataFrom: 'payload',
+      contentType: '',
+      wires: [[list]],
+    },
+    {
+      id: list,
+      type: 'nats-suite-object-get',
+      z: 'FLOW',
+      ...store,
+      operation: 'list',
+      nameFrom: 'msg',
+      outputFormat: 'string',
+      wires: [[listed]],
+    },
+    debugNode(listed),
+  ];
+
+  const comms = connectComms();
+  let flowId;
+  try {
+    await comms.ready;
+    const connected = comms.waitForStatus(srv, d => d.fill === 'green', 20000);
+    flowId = await deployFlow(nodes);
+    await connected;
+
+    const out = await step(comms, `${id}send`, listed);
+    assert.equal(out.operation, 'LIST');
+    assert.deepEqual(
+      out.payload.map(o => o.name),
+      ['a.txt']
+    );
+  } finally {
+    if (flowId) await ignoreFailure(deleteFlow(flowId));
+    comms.close();
+    const nc = await connectDirectNats();
+    await ignoreFailure(
+      (async () => (await new Objm(nc).open(bucket)).destroy())()
+    );
+    await ignoreFailure(nc.close());
+  }
+});

@@ -9,3 +9,5 @@ Register `waitForStatus` / `waitForDebug` **before** `deployFlow` / `triggerInje
 `npm test` always expands `test/**/*.test.js`. A focused run is `node --test --test-concurrency=1 test/<file>.test.js`.
 
 `.html` changes: parse defaults vs `node-input-*` ids (see `test/promotion.test.js`, `test/editor-theme-*.test.js`); inspect both themes after a hard reload. DOM assertions are not visual proof.
+
+TLS tests use the dev CA and server certificate in `config/certs` (mounted at `/data/certs` in Node-RED). Renew them with `sh config/certs/generate.sh && docker compose restart nats-server`.
